@@ -213,7 +213,7 @@ class Runner:
         opt = self.cfg.TRAINER.BiMC.OPTIM
         data = _cfg_value(self.cfg, "DATASET", None)
         return {
-            "version": 22,
+            "version": 23,
             "decision": "sequential_layerwise_expand_if_any_support_sample_min_historical_rd_z_exceeds_fixed_base_layer_threshold",
             "threshold_calibration": "base_source_exclusive_reference_holdout_max_of_per_sample_min_rd_z_per_layer",
             "session_statistic": "per_sample_minimum_historical_rd_z_then_session_any_trigger",
@@ -225,6 +225,8 @@ class Runner:
             "rd_fit": "separate_reconstruction_only_on_current_layer_augmented_session_inputs",
             "rd_calibration": "unweighted_deterministic_current_session_reference_errors",
             "router": "single_softmax_over_all_historical_and_new_experts_on_adapted_layer_input",
+            "routing_preservation": "pre_expansion_global_softmax_relative_historical_responsibility_kl_plus_new_expert_mass_penalty",
+            "layer_feature_preservation": "newest_gated_residual_energy_on_historical_route_and_expert_input_anchors",
             "feature_preservation": "frozen_prefix_replay_cosine_distillation_plus_hard_acceptance_gate",
             "historical_prototypes": "immutable_original_support_prototypes",
             "prototype_calibration": "topk_base_semantic_retrieval_with_fixed_alpha_selected_by_independent_5shot_query",
@@ -260,6 +262,12 @@ class Runner:
                 "l2sp_weight": float(_cfg_value(inc, "L2SP_WEIGHT", 1e-4)),
                 "feature_space_preservation_weight": float(
                     _cfg_value(inc, "FEATURE_SPACE_PRESERVATION_WEIGHT", 1.0)
+                ),
+                "routing_preservation_weight": float(
+                    _cfg_value(inc, "ROUTING_PRESERVATION_WEIGHT", 1.0)
+                ),
+                "layer_feature_preservation_weight": float(
+                    _cfg_value(inc, "LAYER_FEATURE_PRESERVATION_WEIGHT", 1.0)
                 ),
             },
             "optimizer": {
@@ -519,8 +527,8 @@ class Runner:
         if missing:
             raise ValueError(f"Resume checkpoint is missing required fields: {missing}")
         schema = int(payload["schema_version"])
-        if schema != 41:
-            raise ValueError("Checkpoint predates unified-Softmax, sample-wise AE expansion and fixed semantic calibration (schema 41).")
+        if schema != 42:
+            raise ValueError("Checkpoint predates unified-Softmax, sample-wise AE expansion, fixed semantic calibration and unified preservation objective (schema 42).")
         checkpoint_policy = payload.get("expansion_policy")
         if checkpoint_policy != self._expansion_policy():
             raise ValueError(
@@ -922,7 +930,7 @@ class Runner:
         directory.mkdir(parents=True, exist_ok=True)
         topology = self.model_without_dp.export_moe_topology()
         payload = {
-            "schema_version": 41,
+            "schema_version": 42,
             "completed_session": int(completed_session),
             "base_reference_source_ids": list(self.base_reference_source_ids),
             "base_reference_cls_features": self._cpu_copy(self.base_reference_cls_features),
