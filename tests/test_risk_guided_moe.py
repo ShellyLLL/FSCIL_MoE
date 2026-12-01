@@ -1,11 +1,13 @@
 """Regression tests for unified Softmax routing and sample-wise RD expansion."""
 import unittest
+import tempfile
 from types import SimpleNamespace
 import numpy as np
 import torch
 import torch.nn as nn
 from datasets.data_manager import DatasetManager
 from engine.engine import Runner
+from main import setup_cfg
 from models.bimc import BiMC
 from models.clip.model import VisualMoEAdapter
 
@@ -61,6 +63,53 @@ class UnifiedDynamicMoETests(unittest.TestCase):
         self.assertEqual(len(ref_ids),3)
         self.assertEqual(set(fit_labels[fit_mask].tolist()),{1,2,3})
         self.assertEqual(set(ref_labels[ref_mask].tolist()),{1,2,3})
+
+    def test_runner_checkpoint_persists_unified_topology_policy_and_base_split(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cfg=setup_cfg("./configs/datasets/cub200.yaml","./configs/trainers/bimc.yaml")
+            cfg.defrost()
+            cfg.TRAINER.BiMC.CHECKPOINT.ENABLE=True
+            cfg.TRAINER.BiMC.CHECKPOINT.DIR=directory
+            cfg.freeze()
+            adapter=ready_adapter()
+            adapter.set_expansion_threshold(0.875)
+            adapter.add_expert(session_id=1,anchor_expert_id=0,descriptor_residual_rank=2)
+            adapter.freeze_all()
+            model=make_bimc(adapter)
+            model.base_enhanced_visual_prototype=torch.randn(2,8)
+            runner=Runner.__new__(Runner)
+            runner.cfg=cfg
+            runner.model_without_dp=model
+            runner.data_manager=SimpleNamespace(get_support_manifest=lambda:{"sessions":{"0":{}}})
+            runner.base_reference_source_ids=[10,11]
+            runner.base_reference_cls_features={0:{
+                "cls_in":torch.randn(2,8),"labels":torch.tensor([0,1]),
+                "source_ids":torch.tensor([10,11]),
+            }}
+            runner.base_reference_prefix_cache=None
+            runner.base_reference_feature_prototypes=None
+            runner.base_reference_class_ids=None
+            runner.base_reference_accuracy_baseline=None
+            runner.base_semantic_validation_split={
+                "protocol_version":1,"support_shot":5,"query_shot":5,
+                "base_train_source_ids":[1,2],"support_source_ids":[3],"query_source_ids":[4],
+            }
+            runner.acc_list=[80.0]
+            runner.task_acc_list=[[80.0]]
+            runner.session_diagnostics=[]
+            target=runner.save_checkpoint(1,[])
+            payload=torch.load(target,map_location="cpu")
+            self.assertEqual(payload["schema_version"],43)
+            self.assertEqual(payload["expansion_policy"]["version"],24)
+            self.assertEqual(payload["base_semantic_validation_split"],runner.base_semantic_validation_split)
+            restored=make_bimc(VisualMoEAdapter(8,num_experts=2,reduction=2,descriptor_dim=4))
+            restored.rebuild_moe_topology(payload["moe_topology"])
+            restored.load_state_dict(payload["model_state"],strict=True)
+            restored_adapter=restored.clip_model.visual.transformer.resblocks[0].moe_adapter
+            self.assertAlmostEqual(restored_adapter.get_expansion_threshold(),0.875,places=6)
+            self.assertEqual(restored_adapter.num_experts,3)
+            _,weights=restored_adapter.routing_outputs(torch.randn(4,8))
+            torch.testing.assert_close(weights.sum(-1),torch.ones(4))
 
     def test_topology_and_state_roundtrip_restore_threshold_and_global_router(self):
         source=ready_adapter()
