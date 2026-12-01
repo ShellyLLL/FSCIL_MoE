@@ -593,9 +593,13 @@ class VisualMoEAdapter(nn.Module):
         current_old = current[:, :old_count]
         old_mass = current_old.sum(-1, keepdim=True).clamp_min(1e-8)
         current_old = current_old / old_mass
-        relative_kl = F.kl_div(current_old.clamp_min(1e-8).log(), target_old, reduction="batchmean")
+        # Historical router columns are frozen. Their conditional distribution
+        # must therefore remain exactly the pre-expansion distribution; fail
+        # loudly if topology/parameter state violates that invariant.
+        if not torch.allclose(current_old.detach(), target_old, rtol=1e-4, atol=1e-6):
+            raise RuntimeError("Historical relative router responsibilities changed after expert expansion.")
         new_mass = current[:, old_count:].sum(-1) if self.num_experts > old_count else current.new_zeros(current.size(0))
-        return relative_kl + new_mass.mean()
+        return new_mass.mean()
 
     @torch.no_grad()
     def old_anchor_response(self, anchor_mean, anchor_var):
