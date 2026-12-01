@@ -427,6 +427,8 @@ class VisualMoEAdapter(nn.Module):
             raise ValueError("INCREMENTAL_DROPOUT must be in [0, 1).")
         self.register_buffer("base_feature_std", torch.ones(self.d_model, dtype=torch.float32))
         self.register_buffer("base_feature_stats_ready", torch.zeros((), dtype=torch.bool))
+        self.register_buffer("expansion_threshold", torch.tensor(1.0, dtype=torch.float32))
+        self.register_buffer("expansion_threshold_ready", torch.zeros((), dtype=torch.bool))
         self.layer_norm = LayerNorm(self.d_model)
         self.residual_scale = nn.Parameter(torch.ones(1) * float(residual_scale_init))
         self.experts = nn.ModuleList([BottleneckExpert(self.d_model, reduction)
@@ -440,6 +442,33 @@ class VisualMoEAdapter(nn.Module):
         self.expert_anchor_ids = [-1] * self.base_expert_count
         # Runtime-only diagnostic mask. It is deliberately excluded from state_dict.
         self._inference_disabled_expert_ids = frozenset()
+
+    def train(self, mode=True):
+        """Keep frozen historical experts deterministic during later Session training."""
+        super().train(mode)
+        if mode:
+            for expert in self.experts:
+                expert.train(any(parameter.requires_grad for parameter in expert.parameters()))
+            for descriptor in self.descriptors:
+                descriptor.train(any(parameter.requires_grad for parameter in descriptor.parameters()))
+            self.router.train(any(parameter.requires_grad for parameter in self.router.parameters()))
+        return self
+
+    @torch.no_grad()
+    def set_expansion_threshold(self, threshold):
+        value = float(threshold)
+        if not torch.isfinite(torch.tensor(value)):
+            raise ValueError("Layer expansion threshold must be finite.")
+        self.expansion_threshold.fill_(value)
+        self.expansion_threshold_ready.fill_(True)
+
+    def get_expansion_threshold(self):
+        if not bool(self.expansion_threshold_ready.item()):
+            raise RuntimeError("Layer expansion threshold has not been calibrated in the Base validation stage.")
+        value = float(self.expansion_threshold.item())
+        if not torch.isfinite(torch.tensor(value)):
+            raise FloatingPointError("Stored layer expansion threshold is non-finite.")
+        return value
 
     @property
     def num_experts(self):
@@ -490,28 +519,20 @@ class VisualMoEAdapter(nn.Module):
         return self.descriptors[int(expert_id)].update_reference(errors)
 
     def routing_outputs(self, route_features):
-        """Return the exact base-softmax plus incremental-sigmoid gates used by forward."""
+        """One normalized Softmax distribution over every historical and new expert."""
         if route_features.ndim != 2 or route_features.size(-1) != self.d_model:
             raise ValueError("Router inputs must have shape [batch, d_model].")
         if len(self.router.columns) != self.num_experts:
             raise RuntimeError("Router columns and deployed experts are not aligned.")
-        base_logits, base_weights = self.router(route_features, self.base_expert_count)
-        incremental_ids = list(range(self.base_expert_count, self.num_experts))
-        gate_logits = [self.router.columns[index](route_features) for index in incremental_ids]
-        incremental_gates = [torch.sigmoid(value) for value in gate_logits]
-        logits = torch.cat([base_logits] + gate_logits, dim=-1) if gate_logits else base_logits
-        weights = torch.cat([base_weights] + incremental_gates, dim=-1) if incremental_gates else base_weights
-        return logits, weights
+        return self.router(route_features)
 
     def expert_responsibility(self, route_features, expert_id):
-        """Return one expert's deployed responsibility, not a surrogate softmax."""
+        """Return an expert's responsibility under the single global Softmax."""
         expert_id = int(expert_id)
         if expert_id < 0 or expert_id >= self.num_experts:
             raise IndexError(f"Expert id {expert_id} is outside the deployed expert pool.")
-        if expert_id < self.base_expert_count:
-            _, base_weights = self.router(route_features, self.base_expert_count)
-            return base_weights[:, expert_id]
-        return torch.sigmoid(self.router.columns[expert_id](route_features)).reshape(-1)
+        _, weights = self.routing_outputs(route_features)
+        return weights[:, expert_id]
 
     @staticmethod
     def _anchor_points(mean, variance):
@@ -528,34 +549,21 @@ class VisualMoEAdapter(nn.Module):
         self, route_anchor_mean, route_anchor_var,
         expert_anchor_mean, expert_anchor_var,
     ):
-        """Historical feature-space trust-region loss for the newest expert.
-
-        Historical class means and diagonal variances are converted into
-        balanced anchor points. The newest independent gate is discouraged
-        from activating on old classes, while its actual gated residual is
-        penalized relative to the anchor feature energy. Only the newest
-        expert and router column receive gradients from this objective.
-        """
-        fields = (
-            route_anchor_mean, route_anchor_var,
-            expert_anchor_mean, expert_anchor_var,
-        )
+        """Suppress the newest expert's global-Softmax mass and residual on old anchors."""
+        fields = (route_anchor_mean, route_anchor_var, expert_anchor_mean, expert_anchor_var)
         if any(value is None for value in fields):
             raise ValueError("Feature-space preservation requires route and expert-input historical anchors.")
-        route_anchors = self._anchor_points(route_anchor_mean, route_anchor_var).to(
-            device=self.residual_scale.device
-        )
-        expert_anchors = self._anchor_points(expert_anchor_mean, expert_anchor_var).to(
-            device=self.residual_scale.device
-        )
+        route_anchors = self._anchor_points(route_anchor_mean, route_anchor_var).to(device=self.residual_scale.device)
+        expert_anchors = self._anchor_points(expert_anchor_mean, expert_anchor_var).to(device=self.residual_scale.device)
         if route_anchors.shape != expert_anchors.shape:
             raise ValueError("Historical route and expert-input anchors must have aligned class rows and dimensions.")
-        gate = torch.sigmoid(self.router.columns[-1](route_anchors))
+        _, weights = self.routing_outputs(route_anchors)
+        newest_mass = weights[:, -1]
         expert_output = self.experts[-1](expert_anchors.unsqueeze(0)).squeeze(0)
-        gated_residual = self.residual_scale.to(expert_output.dtype) * gate * expert_output
+        gated_residual = self.residual_scale.to(expert_output.dtype) * newest_mass.unsqueeze(-1) * expert_output
         anchor_energy = expert_anchors.float().square().sum(dim=-1).clamp_min(1e-6)
         relative_residual_energy = gated_residual.float().square().sum(dim=-1) / anchor_energy
-        loss = gate.float().square().mean() + relative_residual_energy.mean()
+        loss = newest_mass.float().square().mean() + relative_residual_energy.mean()
         if not torch.isfinite(loss):
             raise FloatingPointError("Historical feature-space preservation loss is non-finite.")
         return loss
@@ -572,48 +580,42 @@ class VisualMoEAdapter(nn.Module):
         return anchors.detach(), responsibilities.detach()
 
     def route_preservation_loss(self, route_anchors, reference_responsibilities):
-        """Preserve historical Base-softmax and incremental-sigmoid responsibilities."""
+        """Preserve historical relative routing and penalize new-expert mass on old anchors."""
         route_anchors = torch.as_tensor(route_anchors, device=self.residual_scale.device).float()
-        reference = torch.as_tensor(
-            reference_responsibilities, device=route_anchors.device
-        ).float().detach()
-        if reference.shape != (route_anchors.size(0), self.num_experts):
-            raise ValueError("Historical routing targets do not align with deployed experts.")
+        reference = torch.as_tensor(reference_responsibilities, device=route_anchors.device).float().detach()
+        if (reference.ndim != 2 or reference.size(0) != route_anchors.size(0)
+                or reference.size(1) < 1 or reference.size(1) > self.num_experts):
+            raise ValueError("Historical routing targets do not align with the deployed expert pool.")
         _, current = self.routing_outputs(route_anchors)
-        base_target = reference[:, :self.base_expert_count].clamp_min(1e-8)
-        base_target = base_target / base_target.sum(-1, keepdim=True).clamp_min(1e-8)
-        base_current = current[:, :self.base_expert_count].clamp_min(1e-8)
-        loss = F.kl_div(base_current.log(), base_target, reduction="batchmean")
-        if self.num_experts > self.base_expert_count:
-            loss = loss + F.mse_loss(
-                current[:, self.base_expert_count:],
-                reference[:, self.base_expert_count:]
-            )
-        return loss
+        old_count = reference.size(1)
+        target_old = reference.clamp_min(1e-8)
+        target_old = target_old / target_old.sum(-1, keepdim=True).clamp_min(1e-8)
+        current_old = current[:, :old_count]
+        old_mass = current_old.sum(-1, keepdim=True).clamp_min(1e-8)
+        current_old = current_old / old_mass
+        relative_kl = F.kl_div(current_old.clamp_min(1e-8).log(), target_old, reduction="batchmean")
+        new_mass = current[:, old_count:].sum(-1) if self.num_experts > old_count else current.new_zeros(current.size(0))
+        return relative_kl + new_mass.mean()
 
     @torch.no_grad()
     def old_anchor_response(self, anchor_mean, anchor_var):
         if anchor_mean is None or anchor_mean.numel() == 0:
             return 0.0
-        anchors = self._anchor_points(anchor_mean, anchor_var).to(
-            device=self.residual_scale.device
-        )
-        return float(torch.sigmoid(self.router.columns[-1](anchors)).mean().item())
+        anchors = self._anchor_points(anchor_mean, anchor_var).to(device=self.residual_scale.device)
+        _, weights = self.routing_outputs(anchors)
+        return float(weights[:, -1].mean().item())
 
     @torch.no_grad()
     def old_anchor_residual_response(
         self, route_anchor_mean, route_anchor_var,
         expert_anchor_mean, expert_anchor_var,
     ):
-        route_anchors = self._anchor_points(route_anchor_mean, route_anchor_var).to(
-            device=self.residual_scale.device
-        )
-        expert_anchors = self._anchor_points(expert_anchor_mean, expert_anchor_var).to(
-            device=self.residual_scale.device
-        )
-        gate = torch.sigmoid(self.router.columns[-1](route_anchors))
+        route_anchors = self._anchor_points(route_anchor_mean, route_anchor_var).to(device=self.residual_scale.device)
+        expert_anchors = self._anchor_points(expert_anchor_mean, expert_anchor_var).to(device=self.residual_scale.device)
+        _, weights = self.routing_outputs(route_anchors)
+        newest_mass = weights[:, -1]
         expert_output = self.experts[-1](expert_anchors.unsqueeze(0)).squeeze(0)
-        residual = self.residual_scale.to(expert_output.dtype) * gate * expert_output
+        residual = self.residual_scale.to(expert_output.dtype) * newest_mass.unsqueeze(-1) * expert_output
         return float(residual.float().norm(dim=-1).mean().item())
 
     def set_inference_expert_mask(self, disabled_expert_ids):

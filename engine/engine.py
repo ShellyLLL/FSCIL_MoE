@@ -63,7 +63,18 @@ class Runner:
         self.evaluator = AccuracyEvaluator(self.data_manager.class_index_in_task)
         self._resume_completed_session = -1
         self._resume_state_dict_list = []
+        self.base_semantic_validation_split = None
+        self._resume_base_semantic_validation_split = None
         self._load_resume_checkpoint_if_requested()
+        if bool(_cfg_value(self._visual_moe_cfg(), "ENABLE", False)):
+            support_shot = int(_cfg_value(self._visual_moe_cfg(), "SEMANTIC_CALIBRATION_SUPPORT_SHOT", 5))
+            query_shot = int(_cfg_value(self._visual_moe_cfg(), "SEMANTIC_CALIBRATION_QUERY_SHOT", 5))
+            self.base_semantic_validation_split = self.data_manager.build_base_semantic_validation_split(
+                support_shot=support_shot, query_shot=query_shot
+            )
+            if (self._resume_base_semantic_validation_split is not None
+                    and self.base_semantic_validation_split != self._resume_base_semantic_validation_split):
+                raise ValueError("Checkpoint Base semantic-validation split differs from the current support manifest/configuration.")
 
     # ------------------------------------------------------------------
     # Generic state / model helpers
@@ -202,10 +213,10 @@ class Runner:
         opt = self.cfg.TRAINER.BiMC.OPTIM
         data = _cfg_value(self.cfg, "DATASET", None)
         return {
-            "version": 21,
-            "decision": "sequential_layerwise_expand_iff_minimum_historical_rd_session_mean_z_gt_1",
-            "threshold": 1.0,
-            "session_statistic": "mean_unweighted_standardized_reconstruction_error_per_historical_rd",
+            "version": 22,
+            "decision": "sequential_layerwise_expand_if_any_support_sample_min_historical_rd_z_exceeds_fixed_base_layer_threshold",
+            "threshold_calibration": "base_source_exclusive_reference_holdout_max_of_per_sample_min_rd_z_per_layer",
+            "session_statistic": "per_sample_minimum_historical_rd_z_then_session_any_trigger",
             "feature_stream": "adapted_hidden_state_after_completed_shallower_blocks",
             "migration": "same_argmin_rd_initializes_expert_and_anchored_rd",
             "expert_initialization": "exact_historical_parameter_copy_and_hidden_width_inheritance",
@@ -213,11 +224,13 @@ class Runner:
             "reuse": "all_existing_experts_and_router_columns_frozen_and_active",
             "rd_fit": "separate_reconstruction_only_on_current_layer_augmented_session_inputs",
             "rd_calibration": "unweighted_deterministic_current_session_reference_errors",
-            "router": "base_softmax_plus_incremental_independent_sigmoid_on_adapted_layer_input",
+            "router": "single_softmax_over_all_historical_and_new_experts_on_adapted_layer_input",
             "feature_preservation": "frozen_prefix_replay_cosine_distillation_plus_hard_acceptance_gate",
             "historical_prototypes": "immutable_original_support_prototypes",
-            "prototype_calibration": "topk_base_semantic_retrieval_with_base_support_loo_alpha_selection",
-            "semantic_alpha_selection": "deterministic_leave_one_source_out_base_support_grid_search_no_test_labels",
+            "prototype_calibration": "topk_base_semantic_retrieval_with_fixed_alpha_selected_by_independent_5shot_query",
+            "semantic_alpha_selection": "base_train_disjoint_5shot_pseudo_incremental_support_query_grid_search",
+            "semantic_calibration_support_shot": int(_cfg_value(moe, "SEMANTIC_CALIBRATION_SUPPORT_SHOT", 5)),
+            "semantic_calibration_query_shot": int(_cfg_value(moe, "SEMANTIC_CALIBRATION_QUERY_SHOT", 5)),
             "visual_moe_enabled": bool(_cfg_value(moe, "ENABLE", False)),
             "insert_blocks": [int(v) for v in _cfg_value(moe, "INSERT_BLOCKS", [])],
             "num_base_experts": int(_cfg_value(moe, "NUM_BASE_EXPERTS", 4)),
@@ -233,7 +246,6 @@ class Runner:
             "semantic_temperature": float(_cfg_value(moe, "SEMANTIC_TEMPERATURE", 0.07)),
             "semantic_retrieval_top_k": int(_cfg_value(moe, "SEMANTIC_RETRIEVAL_TOP_K", 5)),
             "semantic_calibration_max_alpha": float(_cfg_value(moe, "SEMANTIC_CALIBRATION_MAX_ALPHA", 0.5)),
-            "prototype_reliability_k": float(_cfg_value(moe, "PROTOTYPE_RELIABILITY_K", 5.0)),
             "feature_space_acceptance": {
                 "minimum_class_prototype_cosine": float(_cfg_value(moe, "FEATURE_SPACE_MIN_COSINE", 0.98)),
                 "maximum_base_reference_accuracy_drop_pp": float(
@@ -501,14 +513,14 @@ class Runner:
             "support_manifest", "moe_topology", "expansion_policy",
             "base_reference_source_ids", "base_reference_cls_features",
             "base_reference_prefix_cache", "base_reference_feature_prototypes", "base_reference_class_ids",
-            "base_reference_accuracy_baseline",
+            "base_reference_accuracy_baseline", "base_semantic_validation_split",
         )
         missing = [key for key in required if key not in payload]
         if missing:
             raise ValueError(f"Resume checkpoint is missing required fields: {missing}")
         schema = int(payload["schema_version"])
-        if schema != 40:
-            raise ValueError("Checkpoint predates immutable historical prototypes and replay-constrained sequential expansion (schema 40).")
+        if schema != 41:
+            raise ValueError("Checkpoint predates unified-Softmax, sample-wise AE expansion and fixed semantic calibration (schema 41).")
         checkpoint_policy = payload.get("expansion_policy")
         if checkpoint_policy != self._expansion_policy():
             raise ValueError(
@@ -674,9 +686,9 @@ class Runner:
                     f"Checkpoint task state {session_index} is missing calibrated fields: {missing_state}"
                 )
             if session_index == 0:
-                if "semantic_calibration_alpha_max" not in state:
-                    raise ValueError("Checkpoint Base state is missing its LOO-calibrated semantic alpha.")
-                calibrated_alpha = float(state["semantic_calibration_alpha_max"])
+                if "semantic_calibration_alpha" not in state:
+                    raise ValueError("Checkpoint Base state is missing its independent-Query semantic alpha.")
+                calibrated_alpha = float(state["semantic_calibration_alpha"])
                 if not np.isfinite(calibrated_alpha) or not 0.0 <= calibrated_alpha <= 1.0:
                     raise ValueError("Checkpoint Base semantic calibration alpha is invalid.")
             class_ids = torch.as_tensor(state["class_ids"], dtype=torch.long).reshape(-1)
@@ -848,6 +860,9 @@ class Runner:
         if torch.unique(all_checkpoint_ids).numel() != all_checkpoint_ids.numel():
             raise ValueError("Checkpoint task states contain duplicate global class ids.")
         self.data_manager.load_support_manifest(manifest)
+        self._resume_base_semantic_validation_split = payload.get("base_semantic_validation_split")
+        if not isinstance(self._resume_base_semantic_validation_split, dict):
+            raise ValueError("Checkpoint is missing its deterministic Base semantic-validation split.")
         base_proto = payload.get("base_enhanced_visual_prototype")
         if base_proto is None:
             raise ValueError("Checkpoint is missing the frozen Base reference visual prototype bank.")
@@ -862,6 +877,7 @@ class Runner:
         self.model_without_dp.base_enhanced_visual_prototype = base_proto.to(self.device)
         for block_idx, adapter in self._moe_adapters():
             adapter.assert_descriptors_ready()
+            adapter.get_expansion_threshold()
             births = list(adapter.expert_birth_sessions)
             if len(births) != adapter.num_experts or any(
                 int(session) < 0 or int(session) > completed_session for session in births
@@ -906,7 +922,7 @@ class Runner:
         directory.mkdir(parents=True, exist_ok=True)
         topology = self.model_without_dp.export_moe_topology()
         payload = {
-            "schema_version": 40,
+            "schema_version": 41,
             "completed_session": int(completed_session),
             "base_reference_source_ids": list(self.base_reference_source_ids),
             "base_reference_cls_features": self._cpu_copy(self.base_reference_cls_features),
@@ -919,6 +935,7 @@ class Runner:
             "task_states": self._cpu_copy(state_dict_list),
             "base_enhanced_visual_prototype": self._cpu_copy(self.model_without_dp.base_enhanced_visual_prototype),
             "support_manifest": self.data_manager.get_support_manifest(),
+            "base_semantic_validation_split": self.base_semantic_validation_split,
             "acc_list": list(self.acc_list),
             "task_acc_list": copy.deepcopy(self.task_acc_list),
             "session_diagnostics": self._cpu_copy(self.session_diagnostics),
@@ -1200,8 +1217,34 @@ class Runner:
             raise RuntimeError("RD fit/calibration source split is not disjoint.")
         return fit_mask, reference_mask
 
+    @staticmethod
+    def _split_base_rd_reference_rows(labels, source_ids, reference_mask):
+        """Split source-exclusive Base holdouts into RD-statistic and threshold-validation rows."""
+        labels = torch.as_tensor(labels).long().reshape(-1)
+        source_ids = torch.as_tensor(source_ids, device=labels.device).long().reshape(-1)
+        reference_mask = torch.as_tensor(reference_mask, device=labels.device).bool().reshape(-1)
+        if labels.numel() == 0 or source_ids.numel() != labels.numel() or reference_mask.numel() != labels.numel():
+            raise ValueError("Base RD reference labels, source ids and mask must be aligned.")
+        calibration_mask = torch.zeros_like(reference_mask)
+        threshold_mask = torch.zeros_like(reference_mask)
+        for class_id in torch.unique(labels[reference_mask], sorted=True).tolist():
+            rows = torch.nonzero(reference_mask & labels.eq(int(class_id)), as_tuple=False).flatten().tolist()
+            if len(rows) < 2:
+                raise ValueError(f"Base class {int(class_id)} needs at least two held-out RD reference sources.")
+            ordered = sorted(rows, key=lambda row: hashlib.sha256(
+                f"fscil-base-rd-threshold:{int(class_id)}:{int(source_ids[row])}".encode("utf-8")
+            ).digest())
+            calibration_count = min(max(1, len(ordered) // 2), len(ordered) - 1)
+            calibration_mask[ordered[:calibration_count]] = True
+            threshold_mask[ordered[calibration_count:]] = True
+        if (not calibration_mask.any() or not threshold_mask.any()
+                or torch.any(calibration_mask & threshold_mask)
+                or not torch.equal(calibration_mask | threshold_mask, reference_mask)):
+            raise RuntimeError("Base RD reference split is empty, overlapping or incomplete.")
+        return calibration_mask, threshold_mask
+
     def _train_base_descriptors(self, train_loader, extract_loader):
-        """Fit Base RDs on augmented CLS and calibrate immutable reconstruction statistics."""
+        """Fit Base RDs, calibrate error statistics, then fix each layer's novelty threshold."""
         epochs = int(_cfg_value(self.cfg.TRAINER.BiMC.OPTIM, "BASE_DESCRIPTOR_EPOCHS", 8))
         fit_map = self.model_without_dp.collect_blockwise_cls_features(train_loader)
         ref_map = self.model_without_dp.collect_blockwise_cls_features(extract_loader)
@@ -1218,38 +1261,40 @@ class Runner:
                     or torch.unique(fit_sid).numel() != fit_sid.numel()
                     or torch.unique(ref_sid).numel() != ref_sid.numel()):
                 raise RuntimeError(f"Block {block_idx} Base fit/reference source ids are misaligned.")
-            label_map = {int(i): int(y) for i,y in zip(fit_sid.tolist(),fit_y.tolist())}
-            if any(label_map.get(int(i)) != int(y) for i,y in zip(ref_sid.tolist(),ref_y.tolist())):
+            label_map = {int(i): int(y) for i, y in zip(fit_sid.tolist(), fit_y.tolist())}
+            if any(label_map.get(int(i)) != int(y) for i, y in zip(ref_sid.tolist(), ref_y.tolist())):
                 raise RuntimeError(f"Block {block_idx} Base fit/reference labels disagree.")
             classes = torch.unique(ref_y, sorted=True)
-            reference_per_class = max(
-                1, min(5, int(adapter.descriptors[0].buffer_size) // int(classes.numel()))
-            )
-            fit_mask, mask = self._source_exclusive_rd_split(
+            reference_per_class = max(2, min(5, int(adapter.descriptors[0].buffer_size) // int(classes.numel())))
+            fit_mask, reference_mask = self._source_exclusive_rd_split(
                 fit_y, fit_sid, ref_y, ref_sid, per_class_reference=reference_per_class,
             )
+            calibration_mask, threshold_mask = self._split_base_rd_reference_rows(ref_y, ref_sid, reference_mask)
             fit_values = fit_x[fit_mask]
+            calibration_values = ref_x[calibration_mask]
+            threshold_values = ref_x[threshold_mask]
             adapter.set_base_feature_stats(fit_values)
-            selected = [int(v) for v in ref_sid[mask].tolist()]
+
+            selected = [int(value) for value in ref_sid[reference_mask].tolist()]
             if not self.base_reference_source_ids:
                 self.base_reference_source_ids = selected
             elif self.base_reference_source_ids != selected:
                 raise RuntimeError("Base reference source ids differ across MoE blocks.")
-            ref_values = ref_x[mask]
+            reference_values = ref_x[reference_mask]
             self.base_reference_cls_features[int(block_idx)] = {
-                "cls_in": ref_values.detach().cpu().half(),
-                "labels": ref_y[mask].detach().cpu(),
-                "source_ids": ref_sid[mask].detach().cpu(),
+                "cls_in": reference_values.detach().cpu().half(),
+                "labels": ref_y[reference_mask].detach().cpu(),
+                "source_ids": ref_sid[reference_mask].detach().cpu(),
             }
             with torch.no_grad():
                 fit_resp = torch.stack([
-                    adapter.expert_responsibility(fit_values, i)
-                    for i in range(adapter.num_experts)
+                    adapter.expert_responsibility(fit_values, expert_id)
+                    for expert_id in range(adapter.num_experts)
                 ], dim=-1)
             for expert_id in range(adapter.num_experts):
                 loss = self._train_descriptor(
                     adapter, expert_id, fit_values, epochs, fit_resp[:, expert_id],
-                    calibration_values=ref_values, calibration_weights=None,
+                    calibration_values=calibration_values, calibration_weights=None,
                 )
                 descriptor = adapter.descriptors[expert_id]
                 if not descriptor.is_ready() or int(descriptor.error_count.item()) < 2:
@@ -1257,6 +1302,17 @@ class Runner:
                 print(f"=> [AE-Descriptor][B{block_idx}][E{expert_id}] loss={loss:.6f} "
                       f"mean={descriptor.error_mean.item():.6f} std={descriptor.error_std.item():.6f}")
             adapter.assert_descriptors_ready()
+            with torch.no_grad():
+                validation_z = adapter.descriptor_scores(threshold_values, require_ready=True).float()
+                best_validation_z = validation_z.min(dim=1).values
+                if best_validation_z.numel() == 0 or not torch.isfinite(best_validation_z).all():
+                    raise FloatingPointError(f"Block {block_idx} Base threshold validation produced invalid scores.")
+                # The upper envelope of held-out known-Base samples is neither
+                # a Session mean nor a quantile estimate.
+                threshold = float(best_validation_z.max().item())
+                adapter.set_expansion_threshold(threshold)
+            print(f"=> [AE-Threshold][B{block_idx}] threshold={threshold:.6f} "
+                  f"validation_sources={threshold_values.size(0)}")
             adapter.freeze_all()
         if not self.base_reference_source_ids:
             raise RuntimeError("Base RD calibration produced no reference sources.")
@@ -1787,118 +1843,95 @@ class Runner:
         return guided, confidence, top_indices, weights
 
     @torch.no_grad()
-    def _calibrate_semantic_alpha(self, base_state, loader):
-        """Select semantic calibration strength by Base-support leave-one-source-out validation.
-
-        This uses only the fixed Base training support and never reads the test
-        split. Each query is classified against a visual prototype that excludes
-        its own source; the semantic prior for a Base class also excludes that
-        class from its retrieval bank to simulate a genuinely novel category.
-        """
-        configured_max = float(_cfg_value(
-            self._visual_moe_cfg(), "SEMANTIC_CALIBRATION_MAX_ALPHA", 0.5
-        ))
-        if not np.isfinite(configured_max) or not 0.0 <= configured_max <= 1.0:
-            raise ValueError("SEMANTIC_CALIBRATION_MAX_ALPHA must be finite and in [0, 1].")
+    def _calibrate_semantic_alpha(self, base_state, support_loader, query_loader):
+        """Select one fixed alpha on Base-train-disjoint 5-shot Support/Query episodes."""
+        configured_max = float(_cfg_value(self._visual_moe_cfg(), "SEMANTIC_CALIBRATION_MAX_ALPHA", 0.5))
+        support_shot = int(_cfg_value(self._visual_moe_cfg(), "SEMANTIC_CALIBRATION_SUPPORT_SHOT", 5))
+        query_shot = int(_cfg_value(self._visual_moe_cfg(), "SEMANTIC_CALIBRATION_QUERY_SHOT", 5))
+        if (not np.isfinite(configured_max) or not 0.0 <= configured_max <= 1.0
+                or support_shot < 1 or query_shot < 1):
+            raise ValueError("Semantic calibration range and pseudo-incremental shot counts are invalid.")
+        if support_loader is None or query_loader is None:
+            raise ValueError("Semantic alpha calibration requires independent Base pseudo-incremental Support and Query loaders.")
         class_ids = torch.as_tensor(
             base_state.get("class_ids", base_state.get("class_index")),
             device=self.device, dtype=torch.long,
         ).reshape(-1)
         if class_ids.numel() < 2:
-            return 0.0, {
-                "available": False, "reason": "fewer_than_two_base_classes",
-                "selected_alpha_max": 0.0, "validation_accuracy": None,
-            }
-        cache = self.model_without_dp.build_leave_one_out_prototypes(loader, class_ids)
-        classes = torch.as_tensor(cache["classes"], device=self.device, dtype=torch.long).reshape(-1)
-        labels = torch.as_tensor(cache["labels"], device=self.device, dtype=torch.long).reshape(-1)
-        source_ids = torch.as_tensor(cache["source_ids"], device=self.device).reshape(-1)
-        query_features = F.normalize(torch.as_tensor(cache["features"], device=self.device).float(), dim=-1)
-        loo_visual = F.normalize(
-            torch.as_tensor(cache["loo_visual_prototypes"], device=self.device).float(), dim=-1
-        )
-        if (not bool(torch.as_tensor(cache["loo_valid"]).all().item())
-                or query_features.ndim != 2 or loo_visual.ndim != 3
-                or loo_visual.size(0) != query_features.size(0)
-                or loo_visual.size(1) != classes.numel()
-                or labels.numel() != query_features.size(0)
-                or source_ids.numel() != labels.numel()
-                or torch.unique(source_ids).numel() != source_ids.numel()
-                or not torch.isfinite(query_features).all()
-                or not torch.isfinite(loo_visual).all()):
-            raise ValueError("Base semantic-alpha validation requires aligned, source-exclusive LOO support rows.")
-        if not torch.equal(classes.sort().values, class_ids.sort().values):
-            raise ValueError("Base LOO classes do not match the Base classifier class ids.")
-        state_ids = class_ids.tolist()
-        row_map = {int(class_id): row for row, class_id in enumerate(state_ids)}
-        order = torch.as_tensor(
-            [row_map[int(class_id)] for class_id in classes.tolist()],
-            device=self.device, dtype=torch.long,
-        )
-        base_visual = F.normalize(
-            torch.as_tensor(base_state["image_proto"], device=self.device).float()[order], dim=-1
-        )
-        base_semantic = F.normalize(
-            torch.as_tensor(base_state["description_proto"], device=self.device).float()[order], dim=-1
-        )
-        if base_visual.shape != base_semantic.shape or base_visual.size(0) != classes.numel():
-            raise ValueError("Base visual and semantic banks do not align for alpha validation.")
+            raise ValueError("Semantic alpha calibration requires at least two Base classes.")
+        support_features, support_labels, _, _ = self.model_without_dp.inference_all_img_feature(support_loader)
+        query_features, query_labels, _, _ = self.model_without_dp.inference_all_img_feature(query_loader)
+        support_features = F.normalize(torch.as_tensor(support_features, device=self.device).float(), dim=-1)
+        query_features = F.normalize(torch.as_tensor(query_features, device=self.device).float(), dim=-1)
+        support_labels = torch.as_tensor(support_labels, device=self.device, dtype=torch.long).reshape(-1)
+        query_labels = torch.as_tensor(query_labels, device=self.device, dtype=torch.long).reshape(-1)
+        if (support_features.ndim != 2 or query_features.ndim != 2
+                or support_features.size(0) != support_labels.numel()
+                or query_features.size(0) != query_labels.numel()
+                or not torch.isfinite(support_features).all()
+                or not torch.isfinite(query_features).all()):
+            raise ValueError("Pseudo-incremental Support/Query features and labels are malformed.")
+        expected_ids = class_ids.sort().values
+        if (not torch.equal(torch.unique(support_labels, sorted=True), expected_ids)
+                or not torch.equal(torch.unique(query_labels, sorted=True), expected_ids)):
+            raise ValueError("Pseudo-incremental Support and Query must cover every Base class.")
+        support_counts = torch.stack([support_labels.eq(class_id).sum() for class_id in class_ids])
+        query_counts = torch.stack([query_labels.eq(class_id).sum() for class_id in class_ids])
+        if not support_counts.eq(support_shot).all() or not query_counts.eq(query_shot).all():
+            raise ValueError(
+                "Base semantic validation does not match the configured independent "
+                f"{support_shot}-shot Support / {query_shot}-query protocol."
+            )
+        support_prototypes = F.normalize(torch.stack([
+            support_features[support_labels.eq(class_id)].mean(dim=0) for class_id in class_ids
+        ]), dim=-1)
+        base_visual = F.normalize(torch.as_tensor(base_state["image_proto"], device=self.device).float(), dim=-1)
+        base_semantic = F.normalize(torch.as_tensor(base_state["description_proto"], device=self.device).float(), dim=-1)
+        if (base_visual.shape != base_semantic.shape or base_visual.ndim != 2
+                or base_visual.size(0) != class_ids.numel()
+                or base_visual.size(1) != support_prototypes.size(1)):
+            raise ValueError("Base visual and semantic prototype banks do not align with pseudo classes.")
         guided, confidence, _, _ = self._semantic_retrieval_prior(
             base_semantic, base_semantic, base_visual,
-            exclude_indices=torch.arange(classes.numel(), device=self.device),
+            exclude_indices=torch.arange(class_ids.numel(), device=self.device),
         )
-        support_counts = torch.stack([labels.eq(class_id).sum() for class_id in classes]).float()
-        loo_counts = support_counts.unsqueeze(0) - labels.unsqueeze(1).eq(classes.unsqueeze(0)).float()
-        if (loo_counts <= 0).any():
-            raise ValueError("Base semantic-alpha validation requires at least two support sources per class.")
-        reliability_k = float(_cfg_value(self._visual_moe_cfg(), "PROTOTYPE_RELIABILITY_K", 5.0))
-        if not np.isfinite(reliability_k) or reliability_k <= 0:
-            raise ValueError("PROTOTYPE_RELIABILITY_K must be finite and positive.")
-        alpha_factor = confidence.unsqueeze(0) * (
-            1.0 - loo_counts / (loo_counts + reliability_k)
-        )
-        matches = labels.unsqueeze(1).eq(classes.unsqueeze(0))
+        matches = query_labels[:, None].eq(class_ids[None, :])
         if not matches.any(dim=1).all():
-            raise ValueError("Base LOO labels do not map to the Base classifier.")
+            raise ValueError("Pseudo-incremental Query labels do not map to Base classes.")
         targets = matches.long().argmax(dim=1)
         best_alpha, best_accuracy = 0.0, -1.0
-        candidate_rows = []
+        candidate_results = []
         for candidate in torch.linspace(0.0, configured_max, steps=11, device=self.device):
-            alpha = candidate * alpha_factor
-            calibrated = F.normalize(
-                (1.0 - alpha.unsqueeze(-1)) * loo_visual
-                + alpha.unsqueeze(-1) * guided.unsqueeze(0),
-                dim=-1,
-            )
-            logits = torch.einsum("nd,ncd->nc", query_features, calibrated)
-            accuracy = float(logits.argmax(dim=-1).eq(targets).float().mean().item())
-            candidate_value = float(candidate.item())
-            candidate_rows.append({"alpha_max": candidate_value, "accuracy": accuracy})
-            # Iterating upward and updating only on strict improvement makes
-            # ties prefer the more conservative, smaller calibration strength.
+            alpha = float(candidate.item())
+            calibrated = F.normalize((1.0 - alpha) * support_prototypes + alpha * guided, dim=-1)
+            accuracy = float((query_features @ calibrated.t()).argmax(dim=-1).eq(targets).float().mean().item())
+            candidate_results.append({"alpha": alpha, "query_accuracy": accuracy})
             if accuracy > best_accuracy + 1e-12:
-                best_alpha, best_accuracy = candidate_value, accuracy
+                best_alpha, best_accuracy = alpha, accuracy
         diagnostics = {
             "available": True,
-            "method": "base_support_leave_one_source_out",
-            "selected_alpha_max": float(best_alpha),
+            "method": "independent_base_train_disjoint_5shot_support_query",
+            "selected_alpha": float(best_alpha),
             "validation_accuracy": float(best_accuracy),
+            "support_shot": int(support_shot),
+            "query_shot": int(query_shot),
+            "support_count": int(support_features.size(0)),
             "query_count": int(query_features.size(0)),
-            "base_class_count": int(classes.numel()),
+            "base_class_count": int(class_ids.numel()),
             "retrieval_top_k": min(
                 int(_cfg_value(self._visual_moe_cfg(), "SEMANTIC_RETRIEVAL_TOP_K", 5)),
-                max(1, int(classes.numel()) - 1),
+                int(class_ids.numel()) - 1,
             ),
-            "candidate_results": candidate_rows,
+            "retrieval_confidence_mean": float(confidence.mean().item()),
+            "candidate_results": candidate_results,
         }
-        print(
-            f"=> [Semantic-Calibration][Base-LOO] alpha_max={best_alpha:.3f} "
-            f"accuracy={best_accuracy * 100.0:.2f}% queries={query_features.size(0)}"
-        )
+        print(f"=> [Semantic-Calibration][Independent-Query] alpha={best_alpha:.3f} "
+              f"accuracy={best_accuracy * 100.0:.2f}% "
+              f"support={support_features.size(0)} query={query_features.size(0)}")
         return float(best_alpha), diagnostics
 
     def _semantic_guided_visual_prototype_calibration(self, visual, semantic, support_count, old_states):
-        """Apply the same sparse Top-K Base-semantic calibration to full and LOO prototypes."""
+        """Apply one Base-validated scalar alpha to each novel visual prototype."""
         visual = F.normalize(torch.as_tensor(visual, device=self.device).float(), dim=-1)
         semantic = F.normalize(torch.as_tensor(semantic, device=self.device).float(), dim=-1)
         support_count = torch.as_tensor(support_count, device=self.device, dtype=torch.float32)
@@ -1916,7 +1949,6 @@ class Runner:
             return visual, {
                 "alpha": torch.zeros(expected_shape, device=self.device),
                 "semantic_confidence": torch.zeros(classes, device=self.device),
-                "visual_prototype_reliability": torch.ones(expected_shape, device=self.device),
             }
         base = old_states[0]
         base_visual = F.normalize(torch.as_tensor(base["image_proto"], device=self.device).float(), dim=-1)
@@ -1926,51 +1958,46 @@ class Runner:
         guided, confidence, retrieval_indices, retrieval_weights = self._semantic_retrieval_prior(
             semantic, base_semantic, base_visual
         )
-        cfg = self._visual_moe_cfg()
-        alpha_max = float(base.get(
-            "semantic_calibration_alpha_max",
-            getattr(cfg, "SEMANTIC_CALIBRATION_MAX_ALPHA", 0.5),
-        ))
-        reliability_k = float(getattr(cfg, "PROTOTYPE_RELIABILITY_K", 5.0))
-        if (not np.isfinite(alpha_max) or not 0.0 <= alpha_max <= 1.0
-                or not np.isfinite(reliability_k) or reliability_k <= 0):
-            raise ValueError("Semantic calibration alpha or prototype reliability configuration is invalid.")
-        reliability = support_count / (support_count + reliability_k)
-        alpha = alpha_max * confidence * (1.0 - reliability)
+        if "semantic_calibration_alpha" not in base:
+            raise KeyError("Base state is missing the independently validated fixed semantic alpha.")
+        alpha = float(base["semantic_calibration_alpha"])
+        if not np.isfinite(alpha) or not 0.0 <= alpha <= 1.0:
+            raise ValueError("The fixed Base semantic calibration alpha is invalid.")
         if visual.ndim == 3:
             guided = guided.unsqueeze(0)
-        calibrated = F.normalize(
-            (1.0 - alpha.unsqueeze(-1)) * visual + alpha.unsqueeze(-1) * guided,
-            dim=-1,
-        )
+        calibrated = F.normalize((1.0 - alpha) * visual + alpha * guided, dim=-1)
         if not torch.isfinite(calibrated).all() or (calibrated.norm(dim=-1) <= 1e-8).any():
             raise ValueError("Semantic-guided calibration produced invalid prototypes.")
+        alpha_values = torch.full(expected_shape, alpha, device=self.device)
         return calibrated, {
-            "alpha": alpha.detach(),
+            "alpha": alpha_values.detach(),
             "semantic_confidence": confidence.detach(),
-            "visual_prototype_reliability": reliability.detach(),
             "retrieval_indices": retrieval_indices.detach(),
             "retrieval_weights": retrieval_weights.detach(),
         }
 
     def _build_incremental_bank(self, loader, class_index, old_states, semantic_proto=None):
-        """Build full and source-exclusive LOO visual banks with identical calibration."""
+        """Build calibrated banks; source-exclusive LOO is training-only, not alpha validation."""
         if not old_states:
             raise ValueError("Incremental classification requires the Base classifier state.")
         cache = self.model_without_dp.build_leave_one_out_prototypes(loader, class_index)
-        if not bool(cache["loo_valid"].all().item()):
-            raise ValueError("Every incremental source requires another same-class source for LOO.")
         classes, labels = cache["classes"].to(self.device), cache["labels"].to(self.device)
         sources, features = cache["source_ids"].to(self.device), cache["features"].to(self.device).float()
         full_raw = F.normalize(torch.stack([features[labels.eq(cls)].mean(0) for cls in classes]), dim=-1)
         loo_raw = F.normalize(cache["loo_visual_prototypes"].to(self.device).float(), dim=-1)
+        loo_valid = torch.as_tensor(cache["loo_valid"], device=self.device, dtype=torch.bool).reshape(-1)
+        for row in torch.nonzero(~loo_valid, as_tuple=False).flatten().tolist():
+            own_columns = torch.nonzero(classes.eq(labels[row]), as_tuple=False).flatten()
+            if own_columns.numel() != 1:
+                raise RuntimeError("One-shot LOO fallback cannot identify the query class column.")
+            loo_raw[row, int(own_columns.item())] = full_raw[int(own_columns.item())]
         full_counts = torch.as_tensor([torch.unique(sources[labels.eq(cls)]).numel() for cls in classes.tolist()],
                                       device=self.device, dtype=torch.float32)
         loo_counts = torch.tensor([
             [int(torch.unique(sources[labels.eq(cls) & sources.ne(source_id)]).numel())
              for cls in classes.tolist()]
             for source_id in sources.tolist()
-        ], device=self.device, dtype=torch.float32)
+        ], device=self.device, dtype=torch.float32).clamp_min(1.0)
         if semantic_proto is not None:
             semantic_ids = torch.as_tensor(class_index, device=self.device, dtype=torch.long).reshape(-1)
             semantic_proto = torch.as_tensor(semantic_proto, device=self.device).float()
@@ -2026,7 +2053,7 @@ class Runner:
             ).reshape(-1)
             match = source_ids[:, None].eq(support_source_ids[None, :])
             if not bool(match.any(dim=1).all().item()):
-                raise KeyError("Training query source is absent from the LOO support bank.")
+                raise KeyError("Training query source is absent from the incremental support-prototype bank.")
             rows = match.long().argmax(dim=1)
             support_labels = torch.as_tensor(
                 bank["labels"], device=labels.device, dtype=labels.dtype
@@ -2282,7 +2309,8 @@ class Runner:
                 "layer_position": int(layer_position),
                 "processed_blocks_before": list(processed_blocks),
                 "expand": bool(decision.expand),
-                "session_mean_z": float(decision.session_mean_z),
+                "max_best_z": float(decision.max_best_z),
+                "triggered_sample_count": int(decision.triggered_sample_count),
                 "threshold": float(decision.threshold),
                 "anchor_expert_id": int(decision.anchor_expert_id),
                 "support_count": int(decision.support_count),
@@ -2363,7 +2391,8 @@ class Runner:
                 "expert_id": int(expert_id),
                 "expert_anchor_id": anchor_id,
                 "descriptor_anchor_id": int(descriptor.anchor_expert_id),
-                "session_mean_z": float(decision.session_mean_z),
+                "max_best_z": float(decision.max_best_z),
+                "triggered_sample_count": int(decision.triggered_sample_count),
                 "rd_training_loss": float(rd_loss),
                 "rd_training_samples": int(rd_fit_x.size(0)),
                 "rd_reference_samples": int(rd_reference_x.size(0)),
@@ -2509,7 +2538,8 @@ class Runner:
                 "expert_id": int(expert_id),
                 "expert_anchor_id": anchor_id,
                 "descriptor_anchor_id": int(descriptor.anchor_expert_id),
-                "session_mean_z": float(decision.session_mean_z),
+                "max_best_z": float(decision.max_best_z),
+                "triggered_sample_count": int(decision.triggered_sample_count),
                 "threshold": float(decision.threshold),
             })
             processed_blocks.append(block_idx)
@@ -2542,7 +2572,6 @@ class Runner:
         state["image_proto"] = visual.detach()
         state["calibration_alpha"] = calibration["alpha"].detach().cpu()
         state["semantic_confidence"] = calibration["semantic_confidence"].detach().cpu()
-        state["visual_prototype_reliability"] = calibration["visual_prototype_reliability"].detach().cpu()
         state["class_ids"] = torch.as_tensor(class_index, device=self.device, dtype=torch.long)
         state["class_index"] = state["class_ids"]
         state["encoder_version"] = 0
@@ -2572,10 +2601,20 @@ class Runner:
             adaptation, plan_summary = None, None
             class_index = self.data_manager.class_index_in_task[task_id]
             class_names = np.array(self.data_manager.class_names)[class_index].tolist()
-            extract_loader = self.data_manager.get_dataloader(
-                task_id, source="train", mode="test", accumulate_past=False)
-            train_loader = self.data_manager.get_dataloader(
-                task_id, source="train", mode="train", accumulate_past=False)
+            semantic_support_loader = semantic_query_loader = None
+            if task_id == 0 and use_moe:
+                split = self.base_semantic_validation_split
+                if not isinstance(split, dict):
+                    raise RuntimeError("Base semantic-validation split is unavailable.")
+                train_loader = self.data_manager.get_base_training_dataloader(split["base_train_source_ids"])
+                extract_loader = self.data_manager.get_base_source_dataloader(split["base_train_source_ids"])
+                semantic_support_loader = self.data_manager.get_base_source_dataloader(split["support_source_ids"])
+                semantic_query_loader = self.data_manager.get_base_source_dataloader(split["query_source_ids"])
+            else:
+                extract_loader = self.data_manager.get_dataloader(
+                    task_id, source="train", mode="test", accumulate_past=False)
+                train_loader = self.data_manager.get_dataloader(
+                    task_id, source="train", mode="train", accumulate_past=False)
             old_states = list(state_dict_list)
             print(f"\n=> [Session {task_id}] support_manifest={self._support_manifest_hash()}")
             if use_moe:
@@ -2596,10 +2635,10 @@ class Runner:
                             class_names, extract_loader, class_index)
                         state["class_ids"] = torch.as_tensor(class_index, device=self.device, dtype=torch.long)
                         state["class_index"] = state["class_ids"]
-                        alpha_max, alpha_diagnostics = self._calibrate_semantic_alpha(
-                            state, extract_loader
+                        alpha, alpha_diagnostics = self._calibrate_semantic_alpha(
+                            state, semantic_support_loader, semantic_query_loader
                         )
-                        state["semantic_calibration_alpha_max"] = float(alpha_max)
+                        state["semantic_calibration_alpha"] = float(alpha)
                         state["semantic_calibration_validation"] = self._cpu_copy(alpha_diagnostics)
                     state["encoder_version"] = 0
                     state["creation_session"] = 0

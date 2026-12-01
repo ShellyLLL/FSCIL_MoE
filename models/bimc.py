@@ -13,14 +13,16 @@ SESSION_EXPANSION_Z_THRESHOLD = 1.0
 
 @dataclass
 class LayerExpansionDecision:
-    """One Session-level AE novelty decision for a single transformer layer."""
+    """Session-level decision derived from individual support-sample novelty signals."""
     block_idx: int
     expand: bool
-    session_mean_z: float
+    max_best_z: float
     threshold: float
     anchor_expert_id: int
     support_count: int
+    triggered_sample_count: int
     class_diagnostics: dict = None
+
 
 
 def build_loo_cache_from_embeddings(features, labels, source_ids, class_index=None):
@@ -276,11 +278,10 @@ class BiMC(nn.Module):
 
     @torch.no_grad()
     def plan_layer_expansion(self, block_idx, features, class_index):
-        """Use the minimum Session-mean RD Z-score on the current adapted layer input."""
+        """Expand when any scanned support sample is outside every historical RD."""
         block_idx = int(block_idx)
         if block_idx not in features:
             raise KeyError(f"Block {block_idx} did not produce support features.")
-
         adapter = self.clip_model.visual.transformer.resblocks[block_idx].moe_adapter
         adapter.assert_descriptors_ready()
         item = features[block_idx]
@@ -290,64 +291,51 @@ class BiMC(nn.Module):
         expected = sorted(int(value) for value in class_index)
         observed = sorted(int(value) for value in torch.unique(labels, sorted=True).tolist())
         if observed != expected:
-            raise RuntimeError(
-                f"Block {block_idx} received classes {observed}, expected {expected}."
-            )
+            raise RuntimeError(f"Block {block_idx} received classes {observed}, expected {expected}.")
         if (values.ndim != 2 or values.size(0) == 0 or labels.numel() != values.size(0)
                 or sources.numel() != values.size(0) or not torch.isfinite(values).all()):
             raise ValueError(f"Block {block_idx} received empty, misaligned or non-finite support features.")
         if torch.unique(sources).numel() != sources.numel():
             raise ValueError("Session-level expansion requires one deterministic reference row per support source.")
-
-        # One Session statistic per deployed RD: average standardized error
-        # over all support sources. The minimum is the best historical match.
         per_descriptor_z = adapter.descriptor_scores(values, require_ready=True).float()
         if (per_descriptor_z.ndim != 2 or per_descriptor_z.size(0) != values.size(0)
                 or per_descriptor_z.size(1) != adapter.num_experts
                 or not torch.isfinite(per_descriptor_z).all()):
             raise FloatingPointError(f"Block {block_idx} produced invalid RD novelty scores.")
-        session_mean_z = per_descriptor_z.mean(dim=0)
-        anchor_expert_id = int(torch.argmin(session_mean_z).item())
-        score = float(session_mean_z[anchor_expert_id].item())
-        threshold = float(SESSION_EXPANSION_Z_THRESHOLD)
-        if not np.isfinite(score):
-            raise FloatingPointError(f"Block {block_idx} produced a non-finite Session mean Z-score.")
-
-        # Keep the deployed decision Session-level and unchanged, but expose
-        # class-conditional coverage so a good global mean cannot hide a
-        # poorly covered minority/new class in diagnostics.
+        threshold = adapter.get_expansion_threshold()
+        best_z, _ = per_descriptor_z.min(dim=1)
+        novel_mask = best_z > threshold
+        expand = bool(novel_mask.any().item())
+        triggered_count = int(novel_mask.sum().item())
+        # The migration anchor is selected over triggering samples only; this
+        # selection does not alter the per-sample expansion decision.
+        anchor_rows = per_descriptor_z[novel_mask] if expand else per_descriptor_z
+        anchor_expert_id = int(anchor_rows.mean(dim=0).argmin().item())
+        max_best_z = float(best_z.max().item())
         class_diagnostics = {}
         for class_id in expected:
             class_mask = labels.eq(int(class_id))
             if not bool(class_mask.any().item()):
                 raise RuntimeError(f"Block {block_idx} has no RD evidence for class {class_id}.")
-            class_scores = per_descriptor_z[class_mask].mean(dim=0)
-            class_anchor = int(torch.argmin(class_scores).item())
-            class_best_z = float(class_scores[class_anchor].item())
+            class_best_z = best_z[class_mask]
+            class_novel = novel_mask[class_mask]
             class_diagnostics[int(class_id)] = {
                 "support_count": int(class_mask.sum().item()),
-                "best_historical_rd_id": class_anchor,
-                "best_historical_mean_z": class_best_z,
-                "session_threshold_exceeded": bool(class_best_z > threshold),
+                "novel_sample_count": int(class_novel.sum().item()),
+                "mean_best_z": float(class_best_z.mean().item()),
+                "max_best_z": float(class_best_z.max().item()),
             }
-        class_best_values = [
-            item["best_historical_mean_z"] for item in class_diagnostics.values()
-        ]
         decision = LayerExpansionDecision(
-            block_idx=block_idx,
-            expand=score > threshold,
-            session_mean_z=score,
-            threshold=threshold,
-            anchor_expert_id=anchor_expert_id,
-            support_count=int(values.size(0)),
+            block_idx=block_idx, expand=expand, max_best_z=max_best_z,
+            threshold=threshold, anchor_expert_id=anchor_expert_id,
+            support_count=int(values.size(0)), triggered_sample_count=triggered_count,
             class_diagnostics=class_diagnostics,
         )
         print(
             f"=> [Session-Expansion][B{block_idx}] support_n={decision.support_count} "
-            f"min_session_mean_z={score:.6f} threshold={threshold:.1f} "
-            f"class_best_z_range=({min(class_best_values):.6f},{max(class_best_values):.6f}) "
-            f"anchor_expert={anchor_expert_id} "
-            f"decision={'EXPAND' if decision.expand else 'REUSE'}"
+            f"triggered_samples={triggered_count} max_best_z={max_best_z:.6f} "
+            f"threshold={threshold:.6f} anchor_expert={anchor_expert_id} "
+            f"decision={'EXPAND' if expand else 'REUSE'}"
         )
         return decision
 
