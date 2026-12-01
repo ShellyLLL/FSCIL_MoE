@@ -240,6 +240,62 @@ class DatasetManager:
     
 
 
+    def build_base_semantic_validation_split(self, support_shot=5, query_shot=5):
+        """Create deterministic, source-disjoint pseudo-incremental Base Support/Query."""
+        if self.support_manifest is None:
+            raise RuntimeError("Base semantic validation requires the fixed support manifest.")
+        support_shot, query_shot = int(support_shot), int(query_shot)
+        if support_shot < 1 or query_shot < 1:
+            raise ValueError("Semantic-calibration Support and Query shots must be positive.")
+        base_session = self.support_manifest.get("sessions", {}).get("0", {})
+        train_ids, support_ids, query_ids = [], [], []
+        base_classes = [int(value) for value in self.class_index_in_task[0].tolist()]
+        for class_id in base_classes:
+            raw = base_session.get(str(class_id))
+            if raw is None:
+                raise ValueError(f"Base support manifest is missing class {class_id}.")
+            sources = np.asarray(raw, dtype=np.int64).reshape(-1)
+            if (sources.size != np.unique(sources).size or np.any(sources < 0)
+                    or np.any(sources >= len(self.train_targets))
+                    or not np.all(self.train_targets[sources] == class_id)):
+                raise ValueError(f"Base support sources for class {class_id} are malformed.")
+            if sources.size < support_shot + query_shot + 3:
+                raise ValueError(f"Base class {class_id} needs at least {support_shot + query_shot + 3} sources.")
+            ordered = sorted(
+                (int(value) for value in sources.tolist()),
+                key=lambda sid: hashlib.sha256(
+                    f"fscil-semantic-validation:{int(self.support_manifest_seed)}:{class_id}:{sid}".encode()
+                ).digest(),
+            )
+            support_ids.extend(ordered[:support_shot])
+            query_ids.extend(ordered[support_shot:support_shot + query_shot])
+            train_ids.extend(ordered[support_shot + query_shot:])
+        parts = [set(train_ids), set(support_ids), set(query_ids)]
+        if any(not p for p in parts) or any(parts[i] & parts[j] for i in range(3) for j in range(i + 1, 3)):
+            raise RuntimeError("Base semantic-validation partitions are empty or overlap.")
+        expected = {int(sid) for c in base_classes for sid in base_session[str(c)]}
+        if set.union(*parts) != expected:
+            raise RuntimeError("Base semantic-validation split does not partition the Base manifest.")
+        return {"protocol_version": 1, "support_shot": support_shot, "query_shot": query_shot,
+                "class_ids": base_classes, "base_train_source_ids": train_ids,
+                "support_source_ids": support_ids, "query_source_ids": query_ids}
+
+    def get_base_training_dataloader(self, source_ids):
+        """Augmented Base optimizer loader excluding pseudo-incremental validation sources."""
+        source_ids = np.asarray(source_ids, dtype=np.int64).reshape(-1)
+        if (source_ids.size == 0 or np.unique(source_ids).size != source_ids.size
+                or np.any(source_ids < 0) or np.any(source_ids >= len(self.train_targets))):
+            raise ValueError("Base training source ids must be non-empty, unique and in range.")
+        labels = self.train_targets[source_ids]
+        base_classes = np.asarray(self.class_index_in_task[0], dtype=np.int64)
+        if not np.isin(labels, base_classes).all() or not np.array_equal(np.unique(labels), np.sort(base_classes)):
+            raise ValueError("Base training loader must contain every Base class and no novel classes.")
+        class_to_task = {int(cid): 0 for cid in base_classes.tolist()}
+        dataset = TaskDataset(np.asarray(self.train_data)[source_ids], labels,
+                              self.base_train_transform, class_to_task, self.class_names, source_ids)
+        return DataLoader(dataset, batch_size=self.train_batchsize_base, shuffle=True,
+                          num_workers=self.num_workers, drop_last=False, pin_memory=True)
+
     def _select_data_from_class_index(self, x, y, class_idx, shot, source,
                                       task_id=None, accumulated_past=False):
         ret_x = []

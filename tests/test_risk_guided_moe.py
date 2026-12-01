@@ -27,7 +27,7 @@ class UnifiedDynamicMoETests(unittest.TestCase):
         a=ready_adapter(); a.set_expansion_threshold(1.)
         scores=torch.tensor([[.2,1.4],[.4,1.6],[1.2,1.3],[.8,2.]])
         a.descriptor_scores=lambda x,require_ready=True:scores
-        d=make_bimc(a).plan_layer_expansion(0,{"0":{"cls_in":torch.randn(4,8),"labels":torch.tensor([7,7,8,8]),"source_ids":torch.tensor([1,2,3,4])}},[7,8])
+        d=make_bimc(a).plan_layer_expansion(0,{0:{"cls_in":torch.randn(4,8),"labels":torch.tensor([7,7,8,8]),"source_ids":torch.tensor([1,2,3,4])}},[7,8])
         self.assertTrue(d.expand); self.assertEqual(d.triggered_sample_count,1)
         self.assertAlmostEqual(d.max_best_z,1.2); self.assertEqual(d.threshold,1.)
 
@@ -35,7 +35,7 @@ class UnifiedDynamicMoETests(unittest.TestCase):
         a=ready_adapter(); a.set_expansion_threshold(1.)
         scores=torch.tensor([[1.4,.2],[1.6,.4],[1.8,.6],[2.,.8]])
         a.descriptor_scores=lambda x,require_ready=True:scores
-        d=make_bimc(a).plan_layer_expansion(0,{"0":{"cls_in":torch.randn(4,8),"labels":torch.tensor([1,1,2,2]),"source_ids":torch.tensor([1,2,3,4])}},[1,2])
+        d=make_bimc(a).plan_layer_expansion(0,{0:{"cls_in":torch.randn(4,8),"labels":torch.tensor([1,1,2,2]),"source_ids":torch.tensor([1,2,3,4])}},[1,2])
         self.assertFalse(d.expand); self.assertEqual(d.triggered_sample_count,0)
 
     def test_all_experts_share_one_softmax(self):
