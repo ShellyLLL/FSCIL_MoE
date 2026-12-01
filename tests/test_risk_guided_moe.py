@@ -45,6 +45,23 @@ class UnifiedDynamicMoETests(unittest.TestCase):
         _,w=a.routing_outputs(x)
         self.assertEqual(w.shape,(5,3)); torch.testing.assert_close(w.sum(-1),torch.ones(5))
 
+    def test_incremental_rd_split_limits_overlap_to_one_shot_classes(self):
+        fit_labels=torch.tensor([1,2,2,2,3,3])
+        fit_sources=torch.tensor([11,21,22,23,31,32])
+        ref_sources=torch.tensor([32,11,23,21,31,22])
+        label_by_source={11:1,21:2,22:2,23:2,31:3,32:3}
+        ref_labels=torch.tensor([label_by_source[int(v)] for v in ref_sources])
+        fit_mask,ref_mask,one_shot=Runner._incremental_rd_source_split(
+            fit_labels,fit_sources,ref_labels,ref_sources,session_id=4
+        )
+        fit_ids=set(fit_sources[fit_mask].tolist())
+        ref_ids=set(ref_sources[ref_mask].tolist())
+        self.assertEqual(one_shot,[1])
+        self.assertEqual(fit_ids & ref_ids,{11})
+        self.assertEqual(len(ref_ids),3)
+        self.assertEqual(set(fit_labels[fit_mask].tolist()),{1,2,3})
+        self.assertEqual(set(ref_labels[ref_mask].tolist()),{1,2,3})
+
     def test_topology_and_state_roundtrip_restore_threshold_and_global_router(self):
         source=ready_adapter()
         source.set_expansion_threshold(1.375)
