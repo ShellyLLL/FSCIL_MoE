@@ -213,7 +213,7 @@ class Runner:
         opt = self.cfg.TRAINER.BiMC.OPTIM
         data = _cfg_value(self.cfg, "DATASET", None)
         return {
-            "version": 23,
+            "version": 24,
             "decision": "sequential_layerwise_expand_if_any_support_sample_min_historical_rd_z_exceeds_fixed_base_layer_threshold",
             "threshold_calibration": "base_source_exclusive_reference_holdout_max_of_per_sample_min_rd_z_per_layer",
             "session_statistic": "per_sample_minimum_historical_rd_z_then_session_any_trigger",
@@ -225,7 +225,7 @@ class Runner:
             "rd_fit": "separate_reconstruction_only_on_current_layer_augmented_session_inputs",
             "rd_calibration": "unweighted_deterministic_current_session_reference_errors",
             "router": "single_softmax_over_all_historical_and_new_experts_on_adapted_layer_input",
-            "routing_preservation": "pre_expansion_global_softmax_relative_historical_responsibility_kl_plus_new_expert_mass_penalty",
+            "routing_preservation": "frozen_historical_conditional_router_distribution_invariant_plus_new_expert_mass_penalty",
             "layer_feature_preservation": "newest_gated_residual_energy_on_historical_route_and_expert_input_anchors",
             "feature_preservation": "frozen_prefix_replay_cosine_distillation_plus_hard_acceptance_gate",
             "historical_prototypes": "immutable_original_support_prototypes",
@@ -527,8 +527,8 @@ class Runner:
         if missing:
             raise ValueError(f"Resume checkpoint is missing required fields: {missing}")
         schema = int(payload["schema_version"])
-        if schema != 42:
-            raise ValueError("Checkpoint predates unified-Softmax, sample-wise AE expansion, fixed semantic calibration and unified preservation objective (schema 42).")
+        if schema != 43:
+            raise ValueError("Checkpoint predates unified-Softmax, sample-wise AE expansion, fixed semantic calibration and frozen-router preservation contract (schema 43).")
         checkpoint_policy = payload.get("expansion_policy")
         if checkpoint_policy != self._expansion_policy():
             raise ValueError(
@@ -930,7 +930,7 @@ class Runner:
         directory.mkdir(parents=True, exist_ok=True)
         topology = self.model_without_dp.export_moe_topology()
         payload = {
-            "schema_version": 42,
+            "schema_version": 43,
             "completed_session": int(completed_session),
             "base_reference_source_ids": list(self.base_reference_source_ids),
             "base_reference_cls_features": self._cpu_copy(self.base_reference_cls_features),
