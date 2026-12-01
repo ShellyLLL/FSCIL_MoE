@@ -2293,15 +2293,26 @@ class Runner:
             # RD fitting and reference-error calibration must use disjoint
             # support identities. Different augmentations of the same image
             # are not independent calibration samples.
-            fit_mask, rd_reference_mask = self._source_exclusive_rd_split(
-                fit_y, fit_source_ids, ref_y, ref_source_ids, per_class_reference=1,
-            )
-            rd_fit_x = fit_x[fit_mask]
-            rd_fit_sources = fit_source_ids[fit_mask]
-            rd_reference_x = ref_x[rd_reference_mask]
-            rd_reference_sources = ref_source_ids[rd_reference_mask]
-            if set(rd_fit_sources.tolist()) & set(rd_reference_sources.tolist()):
-                raise RuntimeError(f"Block {block_idx} RD fit and calibration sources overlap.")
+            per_class_counts = torch.unique(ref_y, sorted=True, return_counts=True)[1]
+            if bool(per_class_counts.le(1).any().item()):
+                # In 1-shot FSCIL no source-exclusive RD holdout exists. Fit the
+                # new RD on the support views and calibrate its reconstruction
+                # statistics on the deterministic reference views of those same
+                # support identities, as in the task-local SEMA descriptor setup.
+                rd_fit_x = fit_x
+                rd_fit_sources = fit_source_ids
+                rd_reference_x = ref_x
+                rd_reference_sources = ref_source_ids
+            else:
+                fit_mask, rd_reference_mask = self._source_exclusive_rd_split(
+                    fit_y, fit_source_ids, ref_y, ref_source_ids, per_class_reference=1,
+                )
+                rd_fit_x = fit_x[fit_mask]
+                rd_fit_sources = fit_source_ids[fit_mask]
+                rd_reference_x = ref_x[rd_reference_mask]
+                rd_reference_sources = ref_source_ids[rd_reference_mask]
+                if set(rd_fit_sources.tolist()) & set(rd_reference_sources.tolist()):
+                    raise RuntimeError(f"Block {block_idx} RD fit and calibration sources overlap.")
 
             decision = self.model_without_dp.plan_layer_expansion(block_idx, ref_map, class_index)
             decisions.append({
