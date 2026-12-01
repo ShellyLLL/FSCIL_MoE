@@ -2300,16 +2300,20 @@ class Runner:
                 # statistics on the deterministic reference views of those same
                 # support identities, as in the task-local SEMA descriptor setup.
                 rd_fit_x = fit_x
+                rd_fit_y = fit_y
                 rd_fit_sources = fit_source_ids
                 rd_reference_x = ref_x
+                rd_reference_y = ref_y
                 rd_reference_sources = ref_source_ids
             else:
                 fit_mask, rd_reference_mask = self._source_exclusive_rd_split(
                     fit_y, fit_source_ids, ref_y, ref_source_ids, per_class_reference=1,
                 )
                 rd_fit_x = fit_x[fit_mask]
+                rd_fit_y = fit_y[fit_mask]
                 rd_fit_sources = fit_source_ids[fit_mask]
                 rd_reference_x = ref_x[rd_reference_mask]
+                rd_reference_y = ref_y[rd_reference_mask]
                 rd_reference_sources = ref_source_ids[rd_reference_mask]
                 if set(rd_fit_sources.tolist()) & set(rd_reference_sources.tolist()):
                     raise RuntimeError(f"Block {block_idx} RD fit and calibration sources overlap.")
@@ -2407,19 +2411,26 @@ class Runner:
                 "rd_training_loss": float(rd_loss),
                 "rd_training_samples": int(rd_fit_x.size(0)),
                 "rd_reference_samples": int(rd_reference_x.size(0)),
-                "rd_reference_weighting": "uniform_source_exclusive_class_balanced",
+                "rd_reference_weighting": (
+                    "same_source_identity_reference_augmentation_1shot_fallback"
+                    if bool(per_class_counts.le(1).any().item())
+                    else "uniform_source_exclusive_class_balanced"
+                ),
                 "rd_reference_mean_z": rd_reference_mean_z,
                 "rd_effective_reference_count": rd_effective_count,
                 "rd_training_source_ids": sorted(int(value) for value in rd_fit_sources.tolist()),
                 "rd_reference_source_ids": sorted(int(value) for value in rd_reference_sources.tolist()),
-                "rd_fit_reference_source_overlap": 0,
+                "rd_fit_reference_source_overlap": len(
+                    set(int(value) for value in rd_fit_sources.tolist())
+                    & set(int(value) for value in rd_reference_sources.tolist())
+                ),
                 "rd_fit_source_count_by_class": {
-                    int(class_id): int(fit_y[fit_mask].eq(int(class_id)).sum().item())
-                    for class_id in torch.unique(fit_y, sorted=True).tolist()
+                    int(class_id): int(rd_fit_y.eq(int(class_id)).sum().item())
+                    for class_id in torch.unique(rd_fit_y, sorted=True).tolist()
                 },
                 "rd_reference_source_count_by_class": {
-                    int(class_id): int(ref_y[rd_reference_mask].eq(int(class_id)).sum().item())
-                    for class_id in torch.unique(ref_y, sorted=True).tolist()
+                    int(class_id): int(rd_reference_y.eq(int(class_id)).sum().item())
+                    for class_id in torch.unique(rd_reference_y, sorted=True).tolist()
                 },
                 "loss": [],
                 "ce_loss": [],
