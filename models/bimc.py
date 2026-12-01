@@ -20,7 +20,7 @@ class LayerExpansionDecision:
     threshold: float
     anchor_expert_id: int
     support_count: int
-    triggered_sample_count: int
+    triggered_sample_count: int = 0
     class_diagnostics: dict = None
 
 
