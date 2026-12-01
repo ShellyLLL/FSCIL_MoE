@@ -45,6 +45,26 @@ class UnifiedDynamicMoETests(unittest.TestCase):
         _,w=a.routing_outputs(x)
         self.assertEqual(w.shape,(5,3)); torch.testing.assert_close(w.sum(-1),torch.ones(5))
 
+    def test_historical_route_and_layer_residual_preservation_are_differentiable(self):
+        a=ready_adapter()
+        route_mean=torch.randn(3,8)
+        route_var=torch.rand(3,8)+0.1
+        expert_mean=torch.randn(3,8)
+        expert_var=torch.rand(3,8)+0.1
+        anchors, reference=a.snapshot_route_anchor_targets(route_mean,route_var)
+        a.add_expert(session_id=1,anchor_expert_id=0,descriptor_residual_rank=2,gate_bias_init=-1.)
+        route_loss=a.route_preservation_loss(anchors,reference)
+        layer_loss=a.old_feature_preservation_loss(
+            route_mean,route_var,expert_mean,expert_var
+        )
+        total=route_loss+layer_loss
+        self.assertTrue(torch.isfinite(total))
+        total.backward()
+        self.assertIsNotNone(a.router.columns[-1].weight.grad)
+        self.assertIsNotNone(a.experts[-1].c_fc.weight.grad)
+        self.assertTrue(all(p.grad is None for p in a.router.columns[0].parameters()))
+        self.assertTrue(all(p.grad is None for p in a.experts[0].parameters()))
+
     def test_frozen_historical_experts_stay_eval(self):
         a=ready_adapter(); a.add_expert(session_id=1,anchor_expert_id=0,descriptor_residual_rank=2)
         a.train()
