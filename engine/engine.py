@@ -2216,14 +2216,22 @@ class Runner:
         feature_preservation_weight = float(_cfg_value(
             inc_cfg, "FEATURE_SPACE_PRESERVATION_WEIGHT", 1.0
         ))
+        routing_preservation_weight = float(_cfg_value(
+            inc_cfg, "ROUTING_PRESERVATION_WEIGHT", 1.0
+        ))
+        layer_feature_preservation_weight = float(_cfg_value(
+            inc_cfg, "LAYER_FEATURE_PRESERVATION_WEIGHT", 1.0
+        ))
         weight_decay = float(_cfg_value(optim_cfg, "WEIGHT_DECAY", 1e-4))
         if epochs < 1 or descriptor_epochs < 1:
             raise ValueError("Incremental expert and independent RD epochs must be positive.")
         if any(not np.isfinite(value) or value < 0 for value in (
-            l2sp_weight, feature_preservation_weight, weight_decay
+            l2sp_weight, feature_preservation_weight, routing_preservation_weight,
+            layer_feature_preservation_weight, weight_decay
         )):
             raise ValueError(
-                "Incremental L2-SP, feature preservation, and weight decay must be finite and non-negative."
+                "Incremental L2-SP, feature preservation, routing preservation, layer feature preservation, "
+                "and weight decay must be finite and non-negative."
             )
         if feature_preservation_weight > 0:
             old_prefix_tokens, old_final_features, anchor_batch_size = (
@@ -2349,6 +2357,16 @@ class Runner:
                 continue
 
             anchor_id = int(decision.anchor_expert_id)
+            historical_anchor_sets = self._all_old_anchor_sets(old_states, block_idx)
+            if any(historical_anchor_sets[key] is None for key in (
+                "route_mean", "route_var", "expert_mean", "expert_var"
+            )):
+                raise RuntimeError(
+                    f"Block {block_idx} expansion requires historical route and expert-input anchors."
+                )
+            route_anchor_points, historical_route_targets = adapter.snapshot_route_anchor_targets(
+                historical_anchor_sets["route_mean"], historical_anchor_sets["route_var"]
+            )
             expert_id = self.model_without_dp.add_expert(
                 block_idx, task_id, anchor_expert_id=anchor_id
             )
@@ -2436,6 +2454,8 @@ class Runner:
                 "ce_loss": [],
                 "l2sp_loss": [],
                 "feature_space_loss": [],
+                "routing_preservation_loss": [],
+                "layer_feature_preservation_loss": [],
                 "classification_samples_per_epoch": [],
                 "classification_samples_total": 0,
             }
@@ -2454,7 +2474,10 @@ class Runner:
                 # disables expert dropout but does not disable autograd or
                 # optimizer updates on the newest expert/router parameters.
                 self.model.eval()
-                totals = {"ce": 0.0, "l2sp": 0.0, "feature": 0.0, "count": 0}
+                totals = {
+                    "ce": 0.0, "l2sp": 0.0, "feature": 0.0,
+                    "routing": 0.0, "layer_feature": 0.0, "count": 0,
+                }
                 observed_train_classes = set()
                 epoch_refreshes = 0
                 epoch_encoder_steps = []
@@ -2490,6 +2513,19 @@ class Runner:
                         adapter.experts[expert_id], l2sp_anchor
                     )
                     feature_loss = ce_loss.new_zeros(())
+                    routing_loss = ce_loss.new_zeros(())
+                    layer_feature_loss = ce_loss.new_zeros(())
+                    if routing_preservation_weight > 0:
+                        routing_loss = adapter.route_preservation_loss(
+                            route_anchor_points, historical_route_targets
+                        )
+                    if layer_feature_preservation_weight > 0:
+                        layer_feature_loss = adapter.old_feature_preservation_loss(
+                            historical_anchor_sets["route_mean"],
+                            historical_anchor_sets["route_var"],
+                            historical_anchor_sets["expert_mean"],
+                            historical_anchor_sets["expert_var"],
+                        )
                     if feature_preservation_weight > 0:
                         anchor_count = int(old_prefix_tokens.size(0))
                         selected_count = min(int(anchor_batch_size), anchor_count)
@@ -2506,6 +2542,8 @@ class Runner:
                         ce_loss
                         + l2sp_weight * l2sp_loss
                         + feature_preservation_weight * feature_loss
+                        + routing_preservation_weight * routing_loss
+                        + layer_feature_preservation_weight * layer_feature_loss
                     )
                     if not bool(torch.isfinite(total_loss).item()):
                         raise FloatingPointError(
@@ -2521,6 +2559,8 @@ class Runner:
                     totals["ce"] += float(ce_loss.item()) * count
                     totals["l2sp"] += float(l2sp_loss.item()) * count
                     totals["feature"] += float(feature_loss.item()) * count
+                    totals["routing"] += float(routing_loss.item()) * count
+                    totals["layer_feature"] += float(layer_feature_loss.item()) * count
                     totals["count"] += count
                     history["classification_samples_total"] += count
                 if (totals["count"] == 0
@@ -2532,10 +2572,14 @@ class Runner:
                 history["ce_loss"].append(totals["ce"] / denominator)
                 history["l2sp_loss"].append(totals["l2sp"] / denominator)
                 history["feature_space_loss"].append(totals["feature"] / denominator)
+                history["routing_preservation_loss"].append(totals["routing"] / denominator)
+                history["layer_feature_preservation_loss"].append(totals["layer_feature"] / denominator)
                 history["loss"].append(
                     totals["ce"] / denominator
                     + l2sp_weight * totals["l2sp"] / denominator
                     + feature_preservation_weight * totals["feature"] / denominator
+                    + routing_preservation_weight * totals["routing"] / denominator
+                    + layer_feature_preservation_weight * totals["layer_feature"] / denominator
                 )
                 history["classification_samples_per_epoch"].append(totals["count"])
                 history["prototype_refreshes_per_epoch"].append(int(epoch_refreshes))
@@ -2545,6 +2589,8 @@ class Runner:
                     f"ce={history['ce_loss'][-1]:.5f} "
                     f"l2sp={history['l2sp_loss'][-1]:.6f} "
                     f"feature={history['feature_space_loss'][-1]:.6f} "
+                    f"routing={history['routing_preservation_loss'][-1]:.6f} "
+                    f"layer_feature={history['layer_feature_preservation_loss'][-1]:.6f} "
                     f"prototype_refreshes={epoch_refreshes}"
                 )
 
