@@ -120,8 +120,8 @@ class UnifiedDynamicMoETests(unittest.TestCase):
         runner.cfg=SimpleNamespace(TRAINER=SimpleNamespace(BiMC=SimpleNamespace(
             VISUAL_MOE=SimpleNamespace(
                 SEMANTIC_CALIBRATION_MAX_ALPHA=0.5,
-                SEMANTIC_CALIBRATION_SUPPORT_SHOT=2,
-                SEMANTIC_CALIBRATION_QUERY_SHOT=2,
+                SEMANTIC_CALIBRATION_SUPPORT_SHOT=5,
+                SEMANTIC_CALIBRATION_QUERY_SHOT=5,
                 SEMANTIC_TEMPERATURE=0.07,
                 SEMANTIC_RETRIEVAL_TOP_K=1,
             )
@@ -133,9 +133,9 @@ class UnifiedDynamicMoETests(unittest.TestCase):
         runner.model_without_dp=FeatureModel()
         class_ids=torch.tensor([0,1,2])
         prototypes=torch.eye(3)
-        support_features=prototypes.repeat_interleave(2,dim=0)
+        support_features=prototypes.repeat_interleave(5,dim=0)
         query_features=prototypes.repeat_interleave(2,dim=0)
-        labels=torch.tensor([0,0,1,1,2,2])
+        labels=torch.tensor([0]*5+[1]*5+[2]*5)
         state={
             "class_ids":class_ids,
             "image_proto":prototypes,
@@ -148,10 +148,10 @@ class UnifiedDynamicMoETests(unittest.TestCase):
         )
         self.assertGreaterEqual(alpha,0.0)
         self.assertLessEqual(alpha,0.5)
-        self.assertEqual(diagnostics["support_count"],6)
-        self.assertEqual(diagnostics["query_count"],6)
-        self.assertEqual(diagnostics["support_shot"],2)
-        self.assertEqual(diagnostics["query_shot"],2)
+        self.assertEqual(diagnostics["support_count"],15)
+        self.assertEqual(diagnostics["query_count"],15)
+        self.assertEqual(diagnostics["support_shot"],5)
+        self.assertEqual(diagnostics["query_shot"],5)
         self.assertEqual(diagnostics["method"],"independent_base_train_disjoint_5shot_support_query")
 
     def test_base_semantic_support_query_split_is_deterministic(self):
