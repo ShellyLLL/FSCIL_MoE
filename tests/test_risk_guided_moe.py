@@ -114,6 +114,46 @@ class UnifiedDynamicMoETests(unittest.TestCase):
         c,v=Runner._split_base_rd_reference_rows(labels,sources,torch.ones(8,dtype=torch.bool))
         self.assertFalse((c&v).any()); self.assertTrue((c|v).all())
 
+    def test_semantic_alpha_is_selected_on_independent_query_features(self):
+        runner=Runner.__new__(Runner)
+        runner.device=torch.device("cpu")
+        runner.cfg=SimpleNamespace(TRAINER=SimpleNamespace(BiMC=SimpleNamespace(
+            VISUAL_MOE=SimpleNamespace(
+                SEMANTIC_CALIBRATION_MAX_ALPHA=0.5,
+                SEMANTIC_CALIBRATION_SUPPORT_SHOT=2,
+                SEMANTIC_CALIBRATION_QUERY_SHOT=2,
+                SEMANTIC_TEMPERATURE=0.07,
+                SEMANTIC_RETRIEVAL_TOP_K=1,
+            )
+        )))
+        class FeatureModel:
+            @staticmethod
+            def inference_all_img_feature(loader):
+                return loader["features"],loader["labels"],None,None
+        runner.model_without_dp=FeatureModel()
+        class_ids=torch.tensor([0,1,2])
+        prototypes=torch.eye(3)
+        support_features=prototypes.repeat_interleave(2,dim=0)
+        query_features=prototypes.repeat_interleave(2,dim=0)
+        labels=torch.tensor([0,0,1,1,2,2])
+        state={
+            "class_ids":class_ids,
+            "image_proto":prototypes,
+            "description_proto":prototypes,
+        }
+        alpha,diagnostics=runner._calibrate_semantic_alpha(
+            state,
+            {"features":support_features,"labels":labels},
+            {"features":query_features,"labels":labels},
+        )
+        self.assertGreaterEqual(alpha,0.0)
+        self.assertLessEqual(alpha,0.5)
+        self.assertEqual(diagnostics["support_count"],6)
+        self.assertEqual(diagnostics["query_count"],6)
+        self.assertEqual(diagnostics["support_shot"],2)
+        self.assertEqual(diagnostics["query_shot"],2)
+        self.assertEqual(diagnostics["method"],"independent_base_train_disjoint_5shot_support_query")
+
     def test_base_semantic_support_query_split_is_deterministic(self):
         dm=DatasetManager.__new__(DatasetManager); dm.support_manifest_seed=17
         dm.class_index_in_task=[np.array([0,1])]; dm.train_targets=np.array([0]*20+[1]*20)
