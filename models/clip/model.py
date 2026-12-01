@@ -549,7 +549,7 @@ class VisualMoEAdapter(nn.Module):
         self, route_anchor_mean, route_anchor_var,
         expert_anchor_mean, expert_anchor_var,
     ):
-        """Suppress the newest expert's global-Softmax mass and residual on old anchors."""
+        """Penalize the newest expert's gated residual energy on historical layer anchors."""
         fields = (route_anchor_mean, route_anchor_var, expert_anchor_mean, expert_anchor_var)
         if any(value is None for value in fields):
             raise ValueError("Feature-space preservation requires route and expert-input historical anchors.")
@@ -563,7 +563,7 @@ class VisualMoEAdapter(nn.Module):
         gated_residual = self.residual_scale.to(expert_output.dtype) * newest_mass.unsqueeze(-1) * expert_output
         anchor_energy = expert_anchors.float().square().sum(dim=-1).clamp_min(1e-6)
         relative_residual_energy = gated_residual.float().square().sum(dim=-1) / anchor_energy
-        loss = newest_mass.float().square().mean() + relative_residual_energy.mean()
+        loss = relative_residual_energy.mean()
         if not torch.isfinite(loss):
             raise FloatingPointError("Historical feature-space preservation loss is non-finite.")
         return loss
