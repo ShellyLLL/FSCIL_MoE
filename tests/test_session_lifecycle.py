@@ -174,6 +174,10 @@ class SessionLifecycleTests(unittest.TestCase):
             "reference_image_proto": F.normalize(reference.mean(0, keepdim=True), dim=-1),
             "text_features": semantic, "description_proto": semantic,
             "support_count": torch.tensor([8]),
+            # Production Base sessions set this after the independent
+            # pseudo-incremental Support/Query calibration stage.
+            "semantic_calibration_alpha": 0.0,
+            "semantic_calibration_validation": {"available": True, "selected_alpha": 0.0},
             "anchor_by_block": runner._collect_class_anchors([base]),
             "final_feature_anchors": runner._collect_final_feature_anchors([base], 0),
             "creation_session": 0,
