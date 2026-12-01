@@ -64,9 +64,8 @@ class UnifiedDynamicMoETests(unittest.TestCase):
         _,source_weights=source.routing_outputs(x)
         _,restored_weights=restored.routing_outputs(x)
         torch.testing.assert_close(source_weights,restored_weights,rtol=0,atol=0)
-        torch.testing.assert_close(source(x.transpose(0,1).unsqueeze(0))[0],
-                                   restored(x.transpose(0,1).unsqueeze(0))[0],
-                                   rtol=0,atol=0)
+        tokens=torch.randn(4,6,8)
+        torch.testing.assert_close(source(tokens)[0],restored(tokens)[0],rtol=0,atol=0)
 
     def test_historical_route_and_layer_residual_preservation_are_differentiable(self):
         a=ready_adapter()
