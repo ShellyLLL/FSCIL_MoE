@@ -9,4 +9,7 @@ class ConfigSchemaTests(unittest.TestCase):
         self.assertEqual(moe.SEMANTIC_CALIBRATION_QUERY_SHOT,5)
         self.assertFalse(hasattr(moe,"PROTOTYPE_RELIABILITY_K"))
         self.assertEqual(moe.SEMANTIC_RETRIEVAL_TOP_K,5)
+        inc=cfg.TRAINER.BiMC.INCREMENTAL
+        self.assertEqual(inc.ROUTING_PRESERVATION_WEIGHT,1.0)
+        self.assertEqual(inc.LAYER_FEATURE_PRESERVATION_WEIGHT,1.0)
 if __name__=="__main__": unittest.main()
