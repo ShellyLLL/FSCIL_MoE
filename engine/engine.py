@@ -2201,6 +2201,52 @@ class Runner:
               f"support={values.size(0)} parameter_updates=0")
         return history
 
+    @staticmethod
+    def _incremental_rd_source_split(fit_labels, fit_source_ids, reference_labels,
+                                     reference_source_ids, session_id):
+        """Hold out one source per class where possible; retain only unavoidable 1-shot overlap."""
+        fit_labels = torch.as_tensor(fit_labels).long().reshape(-1)
+        fit_sources = torch.as_tensor(fit_source_ids, device=fit_labels.device).long().reshape(-1)
+        reference_labels = torch.as_tensor(reference_labels, device=fit_labels.device).long().reshape(-1)
+        reference_sources = torch.as_tensor(reference_source_ids, device=fit_labels.device).long().reshape(-1)
+        if (fit_labels.numel() == 0 or reference_labels.numel() == 0
+                or fit_sources.numel() != fit_labels.numel()
+                or reference_sources.numel() != reference_labels.numel()
+                or torch.unique(fit_sources).numel() != fit_sources.numel()
+                or torch.unique(reference_sources).numel() != reference_sources.numel()
+                or set(fit_sources.tolist()) != set(reference_sources.tolist())):
+            raise ValueError("Incremental RD fit/reference views require aligned unique source identities.")
+        fit_label_by_source = {int(source): int(label) for source, label in zip(fit_sources.tolist(), fit_labels.tolist())}
+        if any(fit_label_by_source.get(int(source)) != int(label)
+               for source, label in zip(reference_sources.tolist(), reference_labels.tolist())):
+            raise ValueError("Incremental RD fit/reference labels disagree by source identity.")
+        fit_mask = torch.ones(fit_labels.numel(), dtype=torch.bool, device=fit_labels.device)
+        reference_mask = torch.zeros(reference_labels.numel(), dtype=torch.bool, device=fit_labels.device)
+        one_shot_classes = []
+        for class_id in torch.unique(reference_labels, sorted=True).tolist():
+            rows = torch.nonzero(reference_labels.eq(int(class_id)), as_tuple=False).flatten().tolist()
+            if not rows:
+                raise RuntimeError(f"Incremental RD split has no reference source for class {class_id}.")
+            ordered_sources = sorted(
+                (int(reference_sources[row]) for row in rows),
+                key=lambda source: hashlib.sha256(
+                    f"fscil-incremental-rd-reference:{int(session_id)}:{int(class_id)}:{source}".encode()
+                ).digest(),
+            )
+            selected_source = ordered_sources[0]
+            reference_mask |= reference_sources.eq(selected_source)
+            if len(ordered_sources) == 1:
+                one_shot_classes.append(int(class_id))
+            else:
+                fit_mask &= fit_sources.ne(selected_source)
+        if (not fit_mask.any() or not reference_mask.any()
+                or not torch.equal(torch.unique(fit_labels[fit_mask], sorted=True),
+                                   torch.unique(reference_labels, sorted=True))
+                or not torch.equal(torch.unique(reference_labels[reference_mask], sorted=True),
+                                   torch.unique(reference_labels, sorted=True))):
+            raise RuntimeError("Incremental RD source split leaves a class without fit or reference evidence.")
+        return fit_mask, reference_mask, one_shot_classes
+
     def _train_incremental_task_impl(self, task_id, train_loader, extract_loader, class_index,
                                       current_class_name, old_states, semantic_proto=None):
         """Process insertion blocks shallow-to-deep with an isolated train/freeze cycle per layer."""
@@ -2301,30 +2347,23 @@ class Runner:
             # RD fitting and reference-error calibration must use disjoint
             # support identities. Different augmentations of the same image
             # are not independent calibration samples.
-            per_class_counts = torch.unique(ref_y, sorted=True, return_counts=True)[1]
-            if bool(per_class_counts.le(1).any().item()):
-                # In 1-shot FSCIL no source-exclusive RD holdout exists. Fit the
-                # new RD on the support views and calibrate its reconstruction
-                # statistics on the deterministic reference views of those same
-                # support identities, as in the task-local SEMA descriptor setup.
-                rd_fit_x = fit_x
-                rd_fit_y = fit_y
-                rd_fit_sources = fit_source_ids
-                rd_reference_x = ref_x
-                rd_reference_y = ref_y
-                rd_reference_sources = ref_source_ids
-            else:
-                fit_mask, rd_reference_mask = self._source_exclusive_rd_split(
-                    fit_y, fit_source_ids, ref_y, ref_source_ids, per_class_reference=1,
+            fit_mask, rd_reference_mask, one_shot_rd_classes = self._incremental_rd_source_split(
+                fit_y, fit_source_ids, ref_y, ref_source_ids, task_id,
+            )
+            rd_fit_x = fit_x[fit_mask]
+            rd_fit_y = fit_y[fit_mask]
+            rd_fit_sources = fit_source_ids[fit_mask]
+            rd_reference_x = ref_x[rd_reference_mask]
+            rd_reference_y = ref_y[rd_reference_mask]
+            rd_reference_sources = ref_source_ids[rd_reference_mask]
+            rd_fit_reference_overlap = len(
+                set(int(value) for value in rd_fit_sources.tolist())
+                & set(int(value) for value in rd_reference_sources.tolist())
+            )
+            if rd_fit_reference_overlap != len(one_shot_rd_classes):
+                raise RuntimeError(
+                    "Incremental RD fit/reference overlap must be limited to exactly the 1-shot classes."
                 )
-                rd_fit_x = fit_x[fit_mask]
-                rd_fit_y = fit_y[fit_mask]
-                rd_fit_sources = fit_source_ids[fit_mask]
-                rd_reference_x = ref_x[rd_reference_mask]
-                rd_reference_y = ref_y[rd_reference_mask]
-                rd_reference_sources = ref_source_ids[rd_reference_mask]
-                if set(rd_fit_sources.tolist()) & set(rd_reference_sources.tolist()):
-                    raise RuntimeError(f"Block {block_idx} RD fit and calibration sources overlap.")
 
             decision = self.model_without_dp.plan_layer_expansion(block_idx, ref_map, class_index)
             decisions.append({
@@ -2431,17 +2470,15 @@ class Runner:
                 "rd_reference_samples": int(rd_reference_x.size(0)),
                 "rd_reference_weighting": (
                     "same_source_identity_reference_augmentation_1shot_fallback"
-                    if bool(per_class_counts.le(1).any().item())
+                    if one_shot_rd_classes
                     else "uniform_source_exclusive_class_balanced"
                 ),
                 "rd_reference_mean_z": rd_reference_mean_z,
                 "rd_effective_reference_count": rd_effective_count,
                 "rd_training_source_ids": sorted(int(value) for value in rd_fit_sources.tolist()),
                 "rd_reference_source_ids": sorted(int(value) for value in rd_reference_sources.tolist()),
-                "rd_fit_reference_source_overlap": len(
-                    set(int(value) for value in rd_fit_sources.tolist())
-                    & set(int(value) for value in rd_reference_sources.tolist())
-                ),
+                "rd_fit_reference_source_overlap": int(rd_fit_reference_overlap),
+                "rd_one_shot_fallback_classes": list(one_shot_rd_classes),
                 "rd_fit_source_count_by_class": {
                     int(class_id): int(rd_fit_y.eq(int(class_id)).sum().item())
                     for class_id in torch.unique(rd_fit_y, sorted=True).tolist()
