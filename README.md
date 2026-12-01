@@ -16,7 +16,7 @@ The candidate architecture has two separate but coordinated mechanisms:
 
 For each layer in shallow-to-deep order, compute each support sample's standardized reconstruction error against every historical RD. A sample is novel only when all historical RDs exceed the fixed Base-derived threshold. If any support sample triggers, add at most one expert at that layer for the Session; otherwise reuse the pool.
 
-The new expert is initialized from the selected historical expert. Its paired RD is initialized from the corresponding historical RD plus a trainable low-rank residual. Train the RD separately with reconstruction loss; then optimize only the new expert and new router column with current-Session classification, L2-SP, and historical feature-anchor preservation. Historical experts, RDs, router columns, and CLIP remain frozen.
+The new expert is initialized from the selected historical expert. Its paired RD is initialized from the corresponding historical RD plus a trainable low-rank residual. Train the RD separately with reconstruction loss; then optimize only the new expert and new router column with current-Session classification, L2-SP, historical routing-distribution preservation, layer-level suppression of the newest expert on old anchors, and final feature-anchor preservation. The routing objective preserves the relative responsibilities of historical experts under the pre-expansion router while penalizing new-expert mass; the layer objective penalizes the newest gated residual on historical route/expert-input anchors. Historical experts, RDs, router columns, and CLIP remain frozen.
 
 ## Prototype calibration and inference
 
