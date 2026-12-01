@@ -134,7 +134,7 @@ class UnifiedDynamicMoETests(unittest.TestCase):
         class_ids=torch.tensor([0,1,2])
         prototypes=torch.eye(3)
         support_features=prototypes.repeat_interleave(5,dim=0)
-        query_features=prototypes.repeat_interleave(2,dim=0)
+        query_features=prototypes.repeat_interleave(5,dim=0)
         labels=torch.tensor([0]*5+[1]*5+[2]*5)
         state={
             "class_ids":class_ids,
