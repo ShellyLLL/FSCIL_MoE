@@ -45,6 +45,29 @@ class UnifiedDynamicMoETests(unittest.TestCase):
         _,w=a.routing_outputs(x)
         self.assertEqual(w.shape,(5,3)); torch.testing.assert_close(w.sum(-1),torch.ones(5))
 
+    def test_topology_and_state_roundtrip_restore_threshold_and_global_router(self):
+        source=ready_adapter()
+        source.set_expansion_threshold(1.375)
+        source.add_expert(
+            session_id=2,anchor_expert_id=1,descriptor_residual_rank=2,gate_bias_init=-3.0
+        )
+        topology=source.export_topology()
+        state={key:value.detach().clone() for key,value in source.state_dict().items()}
+        restored=VisualMoEAdapter(8,num_experts=2,reduction=2,descriptor_dim=4)
+        restored.rebuild_topology(topology)
+        restored.load_state_dict(state,strict=True)
+        self.assertEqual(restored.num_experts,3)
+        self.assertAlmostEqual(restored.get_expansion_threshold(),1.375,places=6)
+        self.assertEqual(restored.expert_birth_sessions,[0,0,2])
+        self.assertEqual(restored.expert_anchor_ids,[-1,-1,1])
+        x=torch.randn(6,8)
+        _,source_weights=source.routing_outputs(x)
+        _,restored_weights=restored.routing_outputs(x)
+        torch.testing.assert_close(source_weights,restored_weights,rtol=0,atol=0)
+        torch.testing.assert_close(source(x.transpose(0,1).unsqueeze(0))[0],
+                                   restored(x.transpose(0,1).unsqueeze(0))[0],
+                                   rtol=0,atol=0)
+
     def test_historical_route_and_layer_residual_preservation_are_differentiable(self):
         a=ready_adapter()
         route_mean=torch.randn(3,8)
