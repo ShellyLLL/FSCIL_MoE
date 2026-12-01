@@ -239,6 +239,8 @@ class SessionLifecycleTests(unittest.TestCase):
             self.assertEqual(len(history["l2sp_loss"]), 2)
             self.assertEqual(len(history["ce_loss"]), 2)
             self.assertEqual(len(history["feature_space_loss"]), 2)
+            self.assertEqual(len(history["routing_preservation_loss"]), 2)
+            self.assertEqual(len(history["layer_feature_preservation_loss"]), 2)
             self.assertEqual(
                 history["prototype_refresh_policy"],
                 "rebuild_source_exclusive_support_bank_before_every_optimizer_update",
