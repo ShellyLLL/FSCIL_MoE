@@ -456,6 +456,7 @@ class VisualMoEAdapter(nn.Module):
 
     @torch.no_grad()
     def set_expansion_threshold(self, threshold):
+        self.assert_descriptors_ready()
         value = float(threshold)
         if not torch.isfinite(torch.tensor(value)):
             raise ValueError("Layer expansion threshold must be finite.")
@@ -680,6 +681,12 @@ class VisualMoEAdapter(nn.Module):
         if isinstance(session_id, bool) or int(session_id) <= 0:
             raise ValueError("Incremental expert birth session must be a positive integer.")
         session_id = int(session_id)
+        if self.expert_birth_sessions and session_id <= max(self.expert_birth_sessions):
+            raise ValueError(
+                "A visual layer can receive at most one incremental expert per Session, "
+                "and birth sessions must increase monotonically."
+            )
+        self.assert_descriptors_ready()
         anchor_expert_id = 0 if anchor_expert_id is None else int(anchor_expert_id)
         if anchor_expert_id < 0 or anchor_expert_id >= self.num_experts:
             raise ValueError(
@@ -835,6 +842,15 @@ class VisualMoEAdapter(nn.Module):
                 int(hidden_dim), int(birth_session), int(expert_anchor_id),
                 int(descriptor_anchor_id), int(residual_rank), float(dropout),
             ))
+        incremental_births = [
+            item[1] for item in validated[self.base_expert_count:]
+        ]
+        if (len(incremental_births) != len(set(incremental_births))
+                or incremental_births != sorted(incremental_births)):
+            raise ValueError(
+                "MoE topology must contain at most one incremental expert per layer per Session "
+                "with monotonically increasing birth sessions."
+            )
 
         experts, descriptors = nn.ModuleList(), nn.ModuleList()
         router, births, expert_anchors = ExpandableRouter(self.d_model), [], []

@@ -356,6 +356,21 @@ class UnifiedDynamicMoETests(unittest.TestCase):
         self.assertFalse(result["within_accuracy_target"])
         self.assertFalse(result["within_target"])
 
+    def test_expansion_requires_ready_descriptors_and_one_expert_per_session(self):
+        uncalibrated=VisualMoEAdapter(8,num_experts=2,reduction=2,descriptor_dim=4)
+        with self.assertRaisesRegex(RuntimeError,"uncalibrated descriptors"):
+            uncalibrated.set_expansion_threshold(1.0)
+
+        adapter=ready_adapter()
+        adapter.set_expansion_threshold(1.0)
+        adapter.add_expert(session_id=1,anchor_expert_id=0,descriptor_residual_rank=2)
+        with self.assertRaisesRegex(ValueError,"at most one incremental expert per Session"):
+            adapter.add_expert(session_id=1,anchor_expert_id=0,descriptor_residual_rank=2)
+        self.assertEqual(adapter.num_experts,3)
+        adapter.freeze_all()
+        with self.assertRaisesRegex(ValueError,"birth sessions must increase monotonically"):
+            adapter.add_expert(session_id=1,anchor_expert_id=0,descriptor_residual_rank=2)
+
     def test_all_experts_share_one_softmax(self):
         a=ready_adapter(); x=torch.randn(5,8)
         _,w=a.routing_outputs(x); torch.testing.assert_close(w.sum(-1),torch.ones(5))
