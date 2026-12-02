@@ -1824,7 +1824,10 @@ class Runner:
         # upstream adapters; stored per-session means are stale after an
         # upstream expert has been optimized.
         anchor_records = [state.get("final_feature_anchors") for state in old_states]
-        if anchor_records and all(
+        replay_historical_prefixes = getattr(
+            self.model_without_dp, "collect_blockwise_cls_features_from_prefix", None
+        )
+        if callable(replay_historical_prefixes) and anchor_records and all(
             isinstance(item, dict) and item.get("prefix_tokens") is not None
             and item.get("labels") is not None
             for item in anchor_records
@@ -1836,9 +1839,7 @@ class Runner:
                 torch.as_tensor(item["labels"], dtype=torch.long).reshape(-1)
                 for item in anchor_records
             ], dim=0)
-            replayed = self.model_without_dp.collect_blockwise_cls_features_from_prefix(
-                prefixes, labels
-            )
+            replayed = replay_historical_prefixes(prefixes, labels)
             if int(block_idx) not in replayed:
                 raise RuntimeError(
                     f"Historical prefix replay did not produce current inputs for block {int(block_idx)}."
