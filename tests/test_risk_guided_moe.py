@@ -340,6 +340,67 @@ class UnifiedDynamicMoETests(unittest.TestCase):
             self.assertEqual(len(resumed_payload["task_states"]),2)
             self.assertEqual(len(resumed_payload["session_diagnostics"]),2)
 
+    def test_checkpoint_publish_failure_rolls_back_completed_session_metrics(self):
+        cfg=setup_cfg("./configs/datasets/cub200.yaml","./configs/trainers/bimc.yaml")
+        cfg.defrost()
+        cfg.TRAINER.BiMC.CHECKPOINT.ENABLE=True
+        cfg.TRAINER.BiMC.END_SESSION=1
+        cfg.freeze()
+        adapter=ready_adapter()
+        adapter.set_expansion_threshold(0.875)
+        adapter.freeze_all()
+        model=make_bimc(adapter)
+        model.base_enhanced_visual_prototype=torch.randn(1,8)
+        base_state=make_checkpoint_task_state(0,[10,11],0)
+        next_state=make_checkpoint_task_state(1,[20,21],1)
+        runner=Runner.__new__(Runner)
+        runner.cfg=cfg
+        runner.model=runner.model_without_dp=model
+        runner.data_manager=FakeCheckpointDataManager()
+        runner.device=torch.device("cpu")
+        runner.acc_list=[80.0]
+        runner.task_acc_list=[[80.0]]
+        runner.session_diagnostics=[{"session":0}]
+        runner.base_reference_source_ids=[10,11]
+        runner.base_reference_cls_features=base_state["reference_cls_by_block"]
+        runner.base_reference_prefix_cache=None
+        runner.base_reference_feature_prototypes=None
+        runner.base_reference_class_ids=None
+        runner.base_reference_accuracy_baseline=None
+        runner.base_semantic_validation_split={
+            "protocol_version":1,"support_shot":5,"query_shot":5,
+            "base_train_source_ids":[1,2],"support_source_ids":[3],"query_source_ids":[4],
+        }
+        runner._resume_completed_session=0
+        runner._resume_state_dict_list=[base_state]
+        runner._log_expert_topology=lambda *args,**kwargs:None
+        runner._routing_diagnostics=lambda *args,**kwargs:{}
+        runner.train_incremental_task=lambda *args,**kwargs:{
+            "task_state":next_state,"decisions":[],"expanded":[],"reused":[],"training":{},
+        }
+        runner._base_reference_feature_diagnostics=lambda state:{}
+        runner._historical_feature_anchor_diagnostics=lambda states:{}
+        runner.inference_task_bilevel=lambda task_id,merged:{
+            "mean_acc":75.0,"base_avg_acc":80.0,"inc_avg_acc":70.0,
+            "harmonic_acc":74.6667,"task_acc":[80.0,70.0],
+        }
+        def fail_publish(*args,**kwargs):
+            raise OSError("synthetic checkpoint publish failure")
+        runner.save_checkpoint=fail_publish
+        before_topology=adapter.export_topology()
+        before_state={key:value.detach().clone() for key,value in adapter.state_dict().items()}
+        before_proto=model.base_enhanced_visual_prototype.clone()
+        with self.assertRaisesRegex(OSError,"synthetic checkpoint publish failure"):
+            runner.run()
+        self.assertEqual(runner.acc_list,[80.0])
+        self.assertEqual(runner.task_acc_list,[[80.0]])
+        self.assertEqual(runner.session_diagnostics,[{"session":0}])
+        self.assertEqual(runner._resume_state_dict_list,[base_state])
+        self.assertEqual(adapter.export_topology(),before_topology)
+        for key,value in adapter.state_dict().items():
+            torch.testing.assert_close(value,before_state[key],rtol=0,atol=0)
+        torch.testing.assert_close(model.base_enhanced_visual_prototype,before_proto,rtol=0,atol=0)
+
     def test_run_rolls_back_all_session_mutations_and_rng_after_failure(self):
         cfg=setup_cfg("./configs/datasets/cub200.yaml","./configs/trainers/bimc.yaml")
         cfg.defrost()
