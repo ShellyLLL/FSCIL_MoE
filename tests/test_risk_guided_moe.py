@@ -1086,7 +1086,7 @@ class UnifiedDynamicMoETests(unittest.TestCase):
         self.assertEqual(diagnostics["query_count"],15)
         self.assertEqual(diagnostics["support_shot"],5)
         self.assertEqual(diagnostics["query_shot"],5)
-        self.assertEqual(diagnostics["method"],"independent_base_train_disjoint_5shot_support_query")
+        self.assertEqual(diagnostics["method"],"independent_base_train_disjoint_configured_shot_support_query")
 
     def test_base_semantic_support_query_split_is_deterministic(self):
         dm=DatasetManager.__new__(DatasetManager); dm.support_manifest_seed=17
