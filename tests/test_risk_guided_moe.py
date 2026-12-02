@@ -453,6 +453,32 @@ class UnifiedDynamicMoETests(unittest.TestCase):
             expected_modes,
         )
 
+    def test_transaction_rollback_restores_present_none_base_prototype(self):
+        adapter=ready_adapter()
+        adapter.freeze_all()
+        model=make_bimc(adapter)
+        model.base_enhanced_visual_prototype=None
+        runner=Runner.__new__(Runner)
+        runner.model=runner.model_without_dp=model
+        runner.data_manager=FakeCheckpointDataManager()
+        runner.device=torch.device("cpu")
+        runner.base_reference_source_ids=[]
+        runner.base_reference_cls_features={}
+        runner.base_reference_prefix_cache=None
+        runner.base_reference_feature_prototypes=None
+        runner.base_reference_class_ids=None
+        runner.base_reference_accuracy_baseline=None
+        runner.acc_list=[]
+        runner.task_acc_list=[]
+        runner.session_diagnostics=[]
+        state_list=[]
+        snapshot=runner._snapshot_session_transaction(state_list)
+
+        model.base_enhanced_visual_prototype=torch.randn(2,8)
+        runner._restore_session_transaction(snapshot,state_list)
+        self.assertTrue(hasattr(model,"base_enhanced_visual_prototype"))
+        self.assertIsNone(model.base_enhanced_visual_prototype)
+
     def test_transaction_rollback_removes_new_prototype_and_restores_manifest(self):
         adapter=ready_adapter()
         adapter.set_expansion_threshold(0.625)
