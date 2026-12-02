@@ -302,7 +302,11 @@ class BiMC(nn.Module):
         adapter = self.clip_model.visual.transformer.resblocks[block_idx].moe_adapter
         adapter.assert_descriptors_ready()
         item = features[block_idx]
-        values = torch.as_tensor(item["cls_in"], device=self.device).float()
+        # RD fitting/calibration is defined on expert inputs; expansion
+        # detection must score that same representation, not the router alias.
+        values = torch.as_tensor(
+            item.get("expert_in", item["cls_in"]), device=self.device
+        ).float()
         labels = torch.as_tensor(item["labels"], device=self.device, dtype=torch.long).reshape(-1)
         sources = torch.as_tensor(item["source_ids"], device=self.device).reshape(-1)
         expected = sorted(int(value) for value in class_index)

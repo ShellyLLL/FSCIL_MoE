@@ -141,6 +141,27 @@ class UnifiedDynamicMoETests(unittest.TestCase):
         self.assertTrue(d.expand); self.assertEqual(d.triggered_sample_count,1)
         self.assertAlmostEqual(d.max_best_z,1.2); self.assertEqual(d.threshold,1.)
 
+    def test_expansion_planning_scores_the_same_representation_used_to_train_rd(self):
+        adapter=ready_adapter()
+        adapter.set_expansion_threshold(1.0)
+        expert_values=torch.tensor([[1.,0.,0.,0.,0.,0.,0.,0.],[0.,1.,0.,0.,0.,0.,0.,0.]])
+        router_values=torch.full_like(expert_values,99.0)
+        observed={}
+        def scores(values,require_ready=True):
+            observed["values"]=values.detach().clone()
+            return torch.tensor([[0.2,0.3],[0.4,0.5]],device=values.device)
+        adapter.descriptor_scores=scores
+        model=make_bimc(adapter)
+        model.plan_layer_expansion(0,{
+            0:{
+                "cls_in":router_values,
+                "expert_in":expert_values,
+                "labels":torch.tensor([7,8]),
+                "source_ids":torch.tensor([1,2]),
+            }
+        },[7,8])
+        torch.testing.assert_close(observed["values"],expert_values)
+
     def test_reuse_if_each_sample_is_covered_by_some_rd(self):
         a=ready_adapter(); a.set_expansion_threshold(1.)
         scores=torch.tensor([[1.4,.2],[1.6,.4],[1.8,.6],[2.,.8]])
