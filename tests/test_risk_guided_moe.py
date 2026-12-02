@@ -355,6 +355,9 @@ class UnifiedDynamicMoETests(unittest.TestCase):
         adapter=ready_adapter()
         adapter.set_expansion_threshold(0.625)
         adapter.freeze_all()
+        first_parameter=next(adapter.parameters())
+        first_parameter.requires_grad_(True)
+        expected_trainability={name:parameter.requires_grad for name,parameter in adapter.named_parameters()}
         model=make_bimc(adapter)
         self.assertFalse(hasattr(model,"base_enhanced_visual_prototype"))
         manifest=make_checkpoint_manifest()
@@ -377,6 +380,7 @@ class UnifiedDynamicMoETests(unittest.TestCase):
 
         model.base_enhanced_visual_prototype=torch.randn(3,8)
         adapter.add_expert(session_id=1,anchor_expert_id=0,descriptor_residual_rank=2)
+        adapter.freeze_all()
         data_manager.support_manifest=make_checkpoint_manifest()
         data_manager.support_manifest["sessions"]["1"]["1"]=[999,1000]
         runner.base_reference_source_ids.append(999)
@@ -385,6 +389,10 @@ class UnifiedDynamicMoETests(unittest.TestCase):
         self.assertFalse(hasattr(model,"base_enhanced_visual_prototype"))
         self.assertEqual(adapter.num_experts,2)
         self.assertAlmostEqual(adapter.get_expansion_threshold(),0.625,places=6)
+        self.assertEqual(
+            {name:parameter.requires_grad for name,parameter in adapter.named_parameters()},
+            expected_trainability,
+        )
         self.assertEqual(data_manager.get_support_manifest(),manifest)
         self.assertEqual(runner.base_reference_source_ids,[10,11])
 
