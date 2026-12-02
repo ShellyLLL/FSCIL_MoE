@@ -262,6 +262,10 @@ class UnifiedDynamicMoETests(unittest.TestCase):
         prefix=vit.reference_prefix_tokens(images)
         replay=vit.forward_from_reference_prefix(prefix)
         torch.testing.assert_close(single,replay,rtol=1e-5,atol=1e-6)
+        replay_with_aux,replay_aux=vit.forward_from_reference_prefix(prefix,return_moe_aux=True)
+        torch.testing.assert_close(single,replay_with_aux,rtol=1e-5,atol=1e-6)
+        self.assertEqual(len(replay_aux),1)
+        self.assertIsNone(replay_aux[0]["reference_cls_in"])
 
     def test_runner_rejects_inference_mask_before_fscil_session(self):
         adapter=ready_adapter().eval()

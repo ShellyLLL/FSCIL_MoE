@@ -1049,17 +1049,14 @@ class VisionTransformer(nn.Module):
             device=self.conv1.weight.device, dtype=self.conv1.weight.dtype
         ).permute(1, 0, 2)
         aux_list = []
-        if return_moe_aux:
-            reference = adapted.detach()
-            for block in self.transformer.resblocks[start:]:
-                adapted, reference, aux = block.forward_dual(
-                    adapted, reference, return_moe_aux=True
-                )
-                if aux is not None:
-                    aux_list.append(aux)
-        else:
-            for block in self.transformer.resblocks[start:]:
-                adapted, _ = block(adapted, return_moe_aux=False)
+        # A frozen prefix is only the starting point for historical replay.
+        # Replaying the frozen-reference stream as well would duplicate every
+        # downstream ViT block, while its CLS diagnostics are not consumed by
+        # historical layer-anchor reconstruction.
+        for block in self.transformer.resblocks[start:]:
+            adapted, aux = block(adapted, return_moe_aux=return_moe_aux)
+            if aux is not None:
+                aux_list.append(aux)
         tokens = adapted.permute(1, 0, 2)
         features = self.ln_post(tokens[:, 0, :])
         if self.proj is not None:
