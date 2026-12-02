@@ -126,6 +126,7 @@ class Runner:
                 int(block_idx),
                 adapter.export_topology(),
                 {key: value.detach().clone() for key, value in adapter.state_dict().items()},
+                {name: bool(parameter.requires_grad) for name, parameter in adapter.named_parameters()},
             ))
         base_prototype = getattr(self.model_without_dp, "base_enhanced_visual_prototype", None)
         return {
@@ -159,11 +160,17 @@ class Runner:
 
     def _restore_session_transaction(self, snapshot, state_dict_list):
         """Roll back model, references, metrics, RNG and module modes as one Session unit."""
-        for block_idx, topology, state in snapshot["adapters"]:
+        for block_idx, topology, state, requires_grad_state in snapshot["adapters"]:
             adapter = self._adapter_by_block(block_idx)
             adapter.rebuild_topology(topology)
             adapter.load_state_dict(state, strict=True)
-            adapter.freeze_all()
+            current_parameters = dict(adapter.named_parameters())
+            if set(current_parameters) != set(requires_grad_state):
+                raise RuntimeError(
+                    f"Session rollback parameter topology mismatch in visual block {block_idx}."
+                )
+            for name, parameter in current_parameters.items():
+                parameter.requires_grad_(requires_grad_state[name])
         self.base_reference_source_ids = list(snapshot["base_reference_source_ids"])
         self.base_reference_cls_features = snapshot["base_reference_cls_features"]
         self.base_reference_prefix_cache = snapshot["base_reference_prefix_cache"]
