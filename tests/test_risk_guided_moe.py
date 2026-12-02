@@ -386,6 +386,58 @@ class UnifiedDynamicMoETests(unittest.TestCase):
         self.assertEqual(anchors["anchor_source"], "replayed_current_upstream_adapters")
         self.assertEqual(anchors["anchor_sample_count"], 3)
 
+    def test_historical_accuracy_gate_uses_global_cross_session_prototype_bank(self):
+        runner=Runner.__new__(Runner)
+        runner.device=torch.device("cpu")
+        runner.model=nn.Module()
+        target_features=torch.tensor([
+            [0.9945219,0.1045285],  # class 0: 6 degrees
+            [0.1045285,0.9945219],  # class 1: 84 degrees
+            [0.9659258,0.2588190],  # class 2: 15 degrees
+        ])
+        current_features=torch.tensor([
+            [0.9876883,0.1564345],  # class 0 drifts to 9 degrees
+            [0.1045285,0.9945219],
+            [0.9659258,0.2588190],
+        ])
+        runner.model_without_dp=SimpleNamespace(
+            extract_img_feature_from_reference_prefix=lambda prefixes:
+                current_features[prefixes[:,0,0].long()].to(prefixes.device)
+        )
+        runner._visual_moe_cfg=lambda:SimpleNamespace(
+            FEATURE_SPACE_MIN_COSINE=0.98,FEATURE_SPACE_MAX_ACCURACY_DROP=0.0
+        )
+        state0={
+            "class_ids":torch.tensor([0,1]),
+            "image_proto":torch.eye(2),
+            "final_feature_anchors":{
+                "prefix_tokens":torch.tensor([[[0.]],[[1.]]]),
+                "final_features":target_features[:2],
+                "source_ids":torch.tensor([10,11]),
+                "labels":torch.tensor([0,1]),
+                "class_ids":torch.tensor([0,1]),
+                "session_id":0,
+            },
+        }
+        state1={
+            "class_ids":torch.tensor([2]),
+            "image_proto":target_features[2:],
+            "final_feature_anchors":{
+                "prefix_tokens":torch.tensor([[[2.]]]),
+                "final_features":target_features[2:],
+                "source_ids":torch.tensor([20]),
+                "labels":torch.tensor([2]),
+                "class_ids":torch.tensor([2]),
+                "session_id":1,
+            },
+        }
+        result=runner._historical_feature_anchor_diagnostics([state0,state1])
+        self.assertTrue(result["within_cosine_target"])
+        self.assertEqual(result["per_session"][0]["historical_prototype_baseline_accuracy"],100.0)
+        self.assertEqual(result["per_session"][0]["historical_prototype_current_accuracy"],50.0)
+        self.assertEqual(result["per_session"][0]["historical_prototype_accuracy_drop"],50.0)
+        self.assertFalse(result["within_accuracy_target"])
+
     def test_historical_prototype_accuracy_gate_catches_boundary_flips_below_cosine_limit(self):
         runner=Runner.__new__(Runner)
         runner.device=torch.device("cpu")

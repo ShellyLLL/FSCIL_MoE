@@ -1569,6 +1569,33 @@ class Runner:
         baseline_accuracies, current_accuracies, accuracy_drops = [], [], []
         per_session = {}
         seen_classes, seen_sources = set(), set()
+
+        # Historical anchors must be evaluated against the complete immutable
+        # prototype bank of all classes seen before the current Session. A
+        # per-Session bank would miss cross-Session class confusion.
+        global_class_id_parts, global_prototype_parts = [], []
+        for state_index, state in enumerate(historical_states):
+            state_ids = torch.as_tensor(
+                state.get("class_ids", state.get("class_index")),
+                device=self.device, dtype=torch.long,
+            ).reshape(-1)
+            state_prototypes = torch.as_tensor(
+                state["image_proto"], device=self.device
+            ).float()
+            if (state_ids.numel() == 0 or state_prototypes.ndim != 2
+                    or state_prototypes.size(0) != state_ids.numel()
+                    or not torch.isfinite(state_prototypes).all()
+                    or torch.unique(state_ids).numel() != state_ids.numel()):
+                raise ValueError(
+                    f"Historical classifier prototype bank for state {state_index} is malformed."
+                )
+            global_class_id_parts.append(state_ids)
+            global_prototype_parts.append(state_prototypes)
+        global_class_ids = torch.cat(global_class_id_parts)
+        if torch.unique(global_class_ids).numel() != global_class_ids.numel():
+            raise ValueError("Historical classifier prototype banks contain duplicate class ids.")
+        global_prototypes = F.normalize(torch.cat(global_prototype_parts), dim=-1)
+
         for state_index, state in enumerate(historical_states):
             anchors = state.get("final_feature_anchors")
             if not isinstance(anchors, dict):
@@ -1622,28 +1649,25 @@ class Runner:
             # Cosine alignment alone does not prove that the immutable
             # historical classifier still separates these classes. Evaluate
             # both the creation-time anchors and their current replay against
-            # the original Session prototype bank.
+            # the complete historical prototype bank, including other Sessions.
             state_class_ids = torch.as_tensor(
                 state.get("class_ids", state.get("class_index")),
                 device=self.device, dtype=torch.long,
             ).reshape(-1)
-            prototypes = F.normalize(
-                torch.as_tensor(state["image_proto"], device=self.device).float(), dim=-1
-            )
-            if (prototypes.ndim != 2 or prototypes.size(0) != state_class_ids.numel()
-                    or prototypes.size(1) != current.size(1)
+            if (global_prototypes.ndim != 2
+                    or global_prototypes.size(1) != current.size(1)
                     or not torch.equal(state_class_ids.sort().values, class_ids.to(self.device).sort().values)):
                 raise ValueError(
                     f"Historical classifier prototypes for Session {session_id} do not align with feature anchors."
                 )
-            matches = labels.to(self.device)[:, None].eq(state_class_ids[None, :])
+            matches = labels.to(self.device)[:, None].eq(global_class_ids[None, :])
             if not bool(matches.any(dim=1).all().item()):
                 raise ValueError(
                     f"Historical feature anchors for Session {session_id} contain labels outside its prototype bank."
                 )
             targets_index = matches.long().argmax(dim=-1)
-            baseline_predictions = (target @ prototypes.t()).argmax(dim=-1)
-            current_predictions = (current @ prototypes.t()).argmax(dim=-1)
+            baseline_predictions = (target @ global_prototypes.t()).argmax(dim=-1)
+            current_predictions = (current @ global_prototypes.t()).argmax(dim=-1)
             baseline_accuracy = float(
                 baseline_predictions.eq(targets_index).float().mean().item() * 100.0
             )
