@@ -10,13 +10,14 @@ class ConfigSchemaTests(unittest.TestCase):
         self.assertEqual(moe.SEMANTIC_CALIBRATION_QUERY_SHOT,5)
         self.assertFalse(hasattr(moe,"PROTOTYPE_RELIABILITY_K"))
         self.assertEqual(moe.SEMANTIC_RETRIEVAL_TOP_K,5)
+        self.assertEqual(moe.INCREMENTAL_DROPOUT,0.0)
         inc=cfg.TRAINER.BiMC.INCREMENTAL
         self.assertEqual(inc.ROUTING_PRESERVATION_WEIGHT,1.0)
         self.assertEqual(inc.LAYER_FEATURE_PRESERVATION_WEIGHT,1.0)
         runner=Runner.__new__(Runner)
         runner.cfg=cfg
         policy=runner._expansion_policy()
-        self.assertEqual(policy["version"],24)
+        self.assertEqual(policy["version"],25)
         self.assertEqual(policy["incremental"]["routing_preservation_weight"],1.0)
         self.assertEqual(policy["incremental"]["layer_feature_preservation_weight"],1.0)
 if __name__=="__main__": unittest.main()
