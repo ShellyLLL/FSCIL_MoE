@@ -2,6 +2,7 @@
 import unittest
 import tempfile
 import random
+import copy
 from types import SimpleNamespace
 import numpy as np
 import torch
@@ -11,7 +12,7 @@ from datasets.data_manager import DatasetManager
 from engine.engine import Runner
 from main import setup_cfg
 from models.bimc import BiMC
-from models.clip.model import VisualMoEAdapter
+from models.clip.model import VisualMoEAdapter, VisionTransformer
 
 def ready_adapter():
     a=VisualMoEAdapter(8,num_experts=2,reduction=2,descriptor_dim=4)
@@ -165,6 +166,36 @@ class UnifiedDynamicMoETests(unittest.TestCase):
         self.assertEqual(restored.router.columns[-1].weight.dtype,torch.float16)
         self.assertEqual(restored.experts[-1].c_proj.weight.dtype,torch.float16)
         self.assertEqual(restored.router.columns[-1].bias.dtype,torch.float16)
+
+    def test_vit_reference_stream_is_opt_in_and_adapted_features_match(self):
+        torch.manual_seed(29)
+        vit=VisionTransformer(
+            input_resolution=8,patch_size=4,width=8,layers=2,heads=2,output_dim=6
+        ).eval()
+        frozen_reference=copy.deepcopy(vit).eval()
+        for parameter in vit.parameters():
+            parameter.requires_grad_(False)
+        adapter=VisualMoEAdapter(8,num_experts=2,reduction=2,descriptor_dim=4).eval()
+        vit.transformer.resblocks[1].moe_adapter=adapter
+        images=torch.randn(3,3,8,8)
+
+        single=vit(images)
+        dual,reference=vit(images,return_reference=True)
+        torch.testing.assert_close(single,dual,rtol=1e-5,atol=1e-6)
+        torch.testing.assert_close(reference,frozen_reference(images),rtol=1e-5,atol=1e-6)
+
+        aux_feature,aux_list=vit(images,return_moe_aux=True)
+        torch.testing.assert_close(single,aux_feature,rtol=1e-5,atol=1e-6)
+        self.assertEqual(len(aux_list),1)
+        self.assertIsNone(aux_list[0]["reference_cls_in"])
+
+        _,_,dual_aux=vit(images,return_reference=True,return_moe_aux=True)
+        self.assertEqual(len(dual_aux),1)
+        self.assertIsNotNone(dual_aux[0]["reference_cls_in"])
+
+        prefix=vit.reference_prefix_tokens(images)
+        replay=vit.forward_from_reference_prefix(prefix)
+        torch.testing.assert_close(single,replay,rtol=1e-5,atol=1e-6)
 
     def test_all_experts_share_one_softmax(self):
         a=ready_adapter(); x=torch.randn(5,8)

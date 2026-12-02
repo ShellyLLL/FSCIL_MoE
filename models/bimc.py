@@ -189,7 +189,9 @@ class BiMC(nn.Module):
                 fallback_source_id += labels.numel()
                 if source_ids.numel() != labels.numel():
                     raise ValueError("Support source ids must align with labels.")
-                _, aux_list = self.clip_model.encode_image(images, return_moe_aux=True)
+                _, _, aux_list = self.clip_model.encode_image(
+                    images, return_moe_aux=True, return_reference=True
+                )
                 if len(aux_list) != len(moe_blocks):
                     raise RuntimeError("MoE auxiliary outputs do not match inserted blocks.")
                 for block_idx, aux in zip(moe_blocks, aux_list):

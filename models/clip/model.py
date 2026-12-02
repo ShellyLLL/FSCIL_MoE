@@ -880,7 +880,7 @@ class VisualMoEAdapter(nn.Module):
         self.expert_anchor_ids.pop()
         self.freeze_all()
 
-    def forward(self, x, route_input=None):
+    def forward(self, x, route_input=None, return_aux=True):
         if x.ndim != 3:
             raise ValueError("VisualMoEAdapter expects [tokens, batch, dim].")
         # Expert and router inputs are the actual adapted hidden state entering
@@ -890,7 +890,7 @@ class VisualMoEAdapter(nn.Module):
         adapted_tokens = self.layer_norm(x)
         route_features = adapted_tokens[0]
         reference_cls = None
-        if route_input is not None:
+        if return_aux and route_input is not None:
             if route_input.ndim == 3 and route_input.shape == x.shape:
                 reference_cls = self.layer_norm(route_input)[0]
             elif route_input.ndim == 2 and route_input.shape == x[0].shape:
@@ -902,17 +902,23 @@ class VisualMoEAdapter(nn.Module):
         disabled = self._inference_disabled_expert_ids
         if disabled and self.training:
             raise RuntimeError("Inference expert masks must be cleared before training.")
-        residual, norms, output_energies = torch.zeros_like(x), [], []
+        residual = torch.zeros_like(x)
+        norms, output_energies = [], []
         for column, expert_id in enumerate(range(self.num_experts)):
             expert_output = self.experts[expert_id](adapted_tokens)
-            output_energies.append(expert_output.float().pow(2).mean())
+            if return_aux:
+                output_energies.append(expert_output.float().pow(2).mean())
             if expert_id in disabled:
-                norms.append(expert_output.detach().float().new_zeros(()))
+                if return_aux:
+                    norms.append(expert_output.detach().float().new_zeros(()))
                 continue
             weighted = expert_output * weights[:, column].unsqueeze(0).unsqueeze(-1)
             residual = residual + weighted
-            norms.append(weighted.detach().float().pow(2).mean().sqrt())
+            if return_aux:
+                norms.append(weighted.detach().float().pow(2).mean().sqrt())
         residual = self.residual_scale.to(residual.dtype) * residual
+        if not return_aux:
+            return residual, None
         return residual, {
             "logits": logits,
             "route_weights": weights,
@@ -945,16 +951,17 @@ class ResidualAttentionBlock(nn.Module):
         self.attn_mask = self.attn_mask.to(dtype=x.dtype, device=x.device) if self.attn_mask is not None else None
         return self.attn(x, x, x, need_weights=False, attn_mask=self.attn_mask)[0]
 
-    def forward(self, x: torch.Tensor):
+    def forward(self, x: torch.Tensor, return_moe_aux=True):
         x = x + self.attention(self.ln_1(x))
         x = x + self.mlp(self.ln_2(x))
         moe_aux = None
         if self.moe_adapter is not None:
-            moe_out, moe_aux = self.moe_adapter(x)
+            moe_out, moe_aux = self.moe_adapter(x, return_aux=return_moe_aux)
             x = x + moe_out
         return x, moe_aux
 
-    def forward_dual(self, adapted_x: torch.Tensor, reference_x: torch.Tensor):
+    def forward_dual(self, adapted_x: torch.Tensor, reference_x: torch.Tensor,
+                     return_moe_aux=True):
         """Advance adapted and frozen-reference streams through one ViT block."""
         # The reference stream is the original frozen CLIP path. It never
         # receives adapter residuals and is retained only for feature-space
@@ -968,7 +975,7 @@ class ResidualAttentionBlock(nn.Module):
         moe_aux = None
         if self.moe_adapter is not None:
             moe_out, moe_aux = self.moe_adapter(
-                adapted_x, route_input=reference_x
+                adapted_x, route_input=reference_x, return_aux=return_moe_aux
             )
             adapted_x = adapted_x + moe_out
         return adapted_x, reference_x, moe_aux
@@ -1038,12 +1045,18 @@ class VisionTransformer(nn.Module):
         adapted = prefix_tokens.to(
             device=self.conv1.weight.device, dtype=self.conv1.weight.dtype
         ).permute(1, 0, 2)
-        reference = adapted.detach()
         aux_list = []
-        for block in self.transformer.resblocks[start:]:
-            adapted, reference, aux = block.forward_dual(adapted, reference)
-            if aux is not None:
-                aux_list.append(aux)
+        if return_moe_aux:
+            reference = adapted.detach()
+            for block in self.transformer.resblocks[start:]:
+                adapted, reference, aux = block.forward_dual(
+                    adapted, reference, return_moe_aux=True
+                )
+                if aux is not None:
+                    aux_list.append(aux)
+        else:
+            for block in self.transformer.resblocks[start:]:
+                adapted, _ = block(adapted, return_moe_aux=False)
         tokens = adapted.permute(1, 0, 2)
         features = self.ln_post(tokens[:, 0, :])
         if self.proj is not None:
@@ -1057,12 +1070,38 @@ class VisionTransformer(nn.Module):
         x = self._embed_image_tokens(x)
 
         has_moe = any(block.moe_adapter is not None for block in self.transformer.resblocks)
+        if has_moe and not return_reference:
+            # The frozen-reference stream is diagnostic only. Normal training
+            # and inference consume the adapted stream alone; explicitly request
+            # return_reference=True when a reference pass is actually needed.
+            adapted_x = x.permute(1, 0, 2)
+            moe_aux_list, adapted_outputs = [], []
+            for block in self.transformer.resblocks:
+                adapted_x, aux = block(adapted_x, return_moe_aux=return_moe_aux)
+                if aux is not None:
+                    moe_aux_list.append(aux)
+                if all_layer_outputs:
+                    adapted_tokens = adapted_x.permute(1, 0, 2)
+                    adapted_feature = self.ln_post(adapted_tokens[:, 0, :])
+                    if self.proj is not None:
+                        adapted_feature = adapted_feature @ self.proj
+                    adapted_outputs.append(adapted_feature)
+            if all_layer_outputs:
+                return (adapted_outputs, moe_aux_list) if return_moe_aux else adapted_outputs
+            adapted_tokens = adapted_x.permute(1, 0, 2)
+            adapted_feature = self.ln_post(adapted_tokens[:, 0, :])
+            if self.proj is not None:
+                adapted_feature = adapted_feature @ self.proj
+            return (adapted_feature, moe_aux_list) if return_moe_aux else adapted_feature
+
         if has_moe:
             adapted_x = x.permute(1, 0, 2)
             reference_x = adapted_x.detach()
             moe_aux_list, adapted_outputs, reference_outputs = [], [], []
             for block in self.transformer.resblocks:
-                adapted_x, reference_x, aux = block.forward_dual(adapted_x, reference_x)
+                adapted_x, reference_x, aux = block.forward_dual(
+                    adapted_x, reference_x, return_moe_aux=return_moe_aux
+                )
                 if aux is not None:
                     moe_aux_list.append(aux)
                 if all_layer_outputs:
