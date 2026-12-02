@@ -2078,7 +2078,40 @@ class Runner:
             semantic = torch.stack([semantic_proto[row_map[int(cid)]] for cid in classes.tolist()])
             novel_full, full_diag = self._semantic_guided_visual_prototype_calibration(full_raw, semantic, full_counts, old_states)
             novel_loo, loo_diag = self._semantic_guided_visual_prototype_calibration(loo_raw, semantic, loo_counts, old_states)
+
+            # A 1-shot class has no source-exclusive visual prototype. Never
+            # substitute its own support feature: that makes the training
+            # query classify against a prototype containing the same source.
+            # Use the Base-retrieved semantic prior only for the missing
+            # class/query pair; full support prototypes remain unchanged for
+            # post-session inference on independent test images.
+            invalid_rows = torch.nonzero(~loo_valid, as_tuple=False).flatten()
+            if invalid_rows.numel():
+                base = old_states[0]
+                semantic_prior, _, _, _ = self._semantic_retrieval_prior(
+                    semantic,
+                    base["description_proto"],
+                    base["image_proto"],
+                )
+                novel_loo = novel_loo.clone()
+                fallback_classes = []
+                for row in invalid_rows.tolist():
+                    own_columns = torch.nonzero(classes.eq(labels[row]), as_tuple=False).flatten()
+                    if own_columns.numel() != 1:
+                        raise RuntimeError("One-shot semantic fallback cannot identify its novel class column.")
+                    column = int(own_columns.item())
+                    novel_loo[row, column] = semantic_prior[column]
+                    fallback_classes.append(int(classes[column].item()))
+                loo_diag = dict(loo_diag or {})
+                loo_diag["one_shot_fallback"] = "source_exclusive_base_semantic_retrieval_prior"
+                loo_diag["one_shot_fallback_rows"] = int(invalid_rows.numel())
+                loo_diag["one_shot_fallback_classes"] = sorted(set(fallback_classes))
         else:
+            if not bool(loo_valid.all().item()):
+                raise RuntimeError(
+                    "One-shot incremental training requires a Base semantic retrieval prior; "
+                    "self-inclusive visual prototype fallback is forbidden."
+                )
             novel_full, novel_loo, full_diag, loo_diag = full_raw, loo_raw, None, None
         old_visual, old_ids = [], []
         for state in old_states:
