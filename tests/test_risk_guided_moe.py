@@ -322,6 +322,36 @@ class UnifiedDynamicMoETests(unittest.TestCase):
         self.assertEqual(anchors["anchor_source"], "replayed_current_upstream_adapters")
         self.assertEqual(anchors["anchor_sample_count"], 3)
 
+    def test_historical_prototype_accuracy_gate_catches_boundary_flips_below_cosine_limit(self):
+        runner=Runner.__new__(Runner)
+        runner.device=torch.device("cpu")
+        runner.model=nn.Module()
+        target_features=torch.tensor([[0.71,0.704],[0.704,0.71]])
+        current_features=torch.tensor([[0.66,0.75],[0.75,0.66]])
+        runner.model_without_dp=SimpleNamespace(
+            extract_img_feature_from_reference_prefix=lambda prefixes: current_features.to(prefixes.device)
+        )
+        runner._visual_moe_cfg=lambda:SimpleNamespace(
+            FEATURE_SPACE_MIN_COSINE=0.98,FEATURE_SPACE_MAX_ACCURACY_DROP=0.0
+        )
+        state={
+            "class_ids":torch.tensor([0,1]),
+            "image_proto":torch.eye(2),
+            "final_feature_anchors":{
+                "prefix_tokens":torch.zeros(2,1,2),
+                "final_features":target_features,
+                "source_ids":torch.tensor([10,20]),
+                "labels":torch.tensor([0,1]),
+                "class_ids":torch.tensor([0,1]),
+                "session_id":0,
+            },
+        }
+        result=runner._historical_feature_anchor_diagnostics([state])
+        self.assertTrue(result["within_cosine_target"])
+        self.assertGreater(result["historical_prototype_accuracy_drop"],0.0)
+        self.assertFalse(result["within_accuracy_target"])
+        self.assertFalse(result["within_target"])
+
     def test_all_experts_share_one_softmax(self):
         a=ready_adapter(); x=torch.randn(5,8)
         _,w=a.routing_outputs(x); torch.testing.assert_close(w.sum(-1),torch.ones(5))

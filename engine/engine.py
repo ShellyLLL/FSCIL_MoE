@@ -1534,6 +1534,7 @@ class Runner:
             return {"available": False, "reason": "no_historical_states"}
         self.model.eval()
         class_cosines, sample_cosines = [], []
+        baseline_accuracies, current_accuracies, accuracy_drops = [], [], []
         per_session = {}
         seen_classes, seen_sources = set(), set()
         for state_index, state in enumerate(historical_states):
@@ -1585,6 +1586,43 @@ class Runner:
                     f"Historical feature replay for Session {session_id} produced invalid embeddings."
                 )
             sample_alignment = F.cosine_similarity(current, target, dim=-1)
+
+            # Cosine alignment alone does not prove that the immutable
+            # historical classifier still separates these classes. Evaluate
+            # both the creation-time anchors and their current replay against
+            # the original Session prototype bank.
+            state_class_ids = torch.as_tensor(
+                state.get("class_ids", state.get("class_index")),
+                device=self.device, dtype=torch.long,
+            ).reshape(-1)
+            prototypes = F.normalize(
+                torch.as_tensor(state["image_proto"], device=self.device).float(), dim=-1
+            )
+            if (prototypes.ndim != 2 or prototypes.size(0) != state_class_ids.numel()
+                    or prototypes.size(1) != current.size(1)
+                    or not torch.equal(state_class_ids.sort().values, class_ids.to(self.device).sort().values)):
+                raise ValueError(
+                    f"Historical classifier prototypes for Session {session_id} do not align with feature anchors."
+                )
+            matches = labels.to(self.device)[:, None].eq(state_class_ids[None, :])
+            if not bool(matches.any(dim=1).all().item()):
+                raise ValueError(
+                    f"Historical feature anchors for Session {session_id} contain labels outside its prototype bank."
+                )
+            targets_index = matches.long().argmax(dim=-1)
+            baseline_predictions = (target @ prototypes.t()).argmax(dim=-1)
+            current_predictions = (current @ prototypes.t()).argmax(dim=-1)
+            baseline_accuracy = float(
+                baseline_predictions.eq(targets_index).float().mean().item() * 100.0
+            )
+            current_accuracy = float(
+                current_predictions.eq(targets_index).float().mean().item() * 100.0
+            )
+            accuracy_drop = max(0.0, baseline_accuracy - current_accuracy)
+            baseline_accuracies.append(baseline_accuracy)
+            current_accuracies.append(current_accuracy)
+            accuracy_drops.append(accuracy_drop)
+
             session_class_cosines = {}
             for class_id in sorted(int(value) for value in class_ids.tolist()):
                 mask = labels.to(self.device).eq(class_id)
@@ -1608,14 +1646,25 @@ class Runner:
                 "class_prototype_cosine_per_class": session_class_cosines,
                 "sample_cosine_mean": float(sample_alignment.mean().item()),
                 "sample_cosine_min": float(sample_alignment.min().item()),
+                "historical_prototype_baseline_accuracy": baseline_accuracy,
+                "historical_prototype_current_accuracy": current_accuracy,
+                "historical_prototype_accuracy_drop": accuracy_drop,
             }
         if not class_cosines:
             return {"available": False, "reason": "empty_historical_anchor_bank"}
         target_cosine = float(_cfg_value(
             self._visual_moe_cfg(), "FEATURE_SPACE_MIN_COSINE", 0.98
         ))
+        max_accuracy_drop = float(_cfg_value(
+            self._visual_moe_cfg(), "FEATURE_SPACE_MAX_ACCURACY_DROP", 0.0
+        ))
         if not np.isfinite(target_cosine) or not -1.0 <= target_cosine <= 1.0:
             raise ValueError("FEATURE_SPACE_MIN_COSINE must be finite and in [-1, 1].")
+        if not np.isfinite(max_accuracy_drop) or max_accuracy_drop < 0:
+            raise ValueError("FEATURE_SPACE_MAX_ACCURACY_DROP must be finite and non-negative.")
+        within_cosine_target = bool(min(class_cosines) >= target_cosine)
+        max_observed_accuracy_drop = float(max(accuracy_drops))
+        within_accuracy_target = bool(max_observed_accuracy_drop <= max_accuracy_drop)
         result = {
             "available": True,
             "num_sessions": int(len(per_session)),
@@ -1625,8 +1674,14 @@ class Runner:
             "class_prototype_cosine_min": float(min(class_cosines)),
             "sample_cosine_mean": float(np.mean(sample_cosines)),
             "sample_cosine_min": float(min(sample_cosines)),
+            "historical_prototype_baseline_accuracy_mean": float(np.mean(baseline_accuracies)),
+            "historical_prototype_current_accuracy_mean": float(np.mean(current_accuracies)),
+            "historical_prototype_accuracy_drop": max_observed_accuracy_drop,
+            "max_accuracy_drop": max_accuracy_drop,
             "minimum_cosine_target": target_cosine,
-            "within_target": bool(min(class_cosines) >= target_cosine),
+            "within_cosine_target": within_cosine_target,
+            "within_accuracy_target": within_accuracy_target,
+            "within_target": within_cosine_target and within_accuracy_target,
             "per_session": per_session,
         }
         print(
@@ -1635,6 +1690,7 @@ class Runner:
             f"class_cosine_mean={result['class_prototype_cosine_mean']:.6f} "
             f"class_cosine_min={result['class_prototype_cosine_min']:.6f} "
             f"sample_cosine_mean={result['sample_cosine_mean']:.6f} "
+            f"prototype_acc_drop={result['historical_prototype_accuracy_drop']:.2f}pp "
             f"within_target={result['within_target']}"
         )
         return result
@@ -2372,8 +2428,11 @@ class Runner:
             if production_data_protocol and not historical_feature_check.get("within_target", False):
                 raise RuntimeError(
                     "Session rejected: historical feature-anchor drift exceeded the configured cosine target: "
-                    f"minimum={historical_feature_check.get('class_prototype_cosine_min')}, "
-                    f"target={historical_feature_check.get('minimum_cosine_target')}."
+                    f"minimum_cosine={historical_feature_check.get('class_prototype_cosine_min')}, "
+                    f"target_cosine={historical_feature_check.get('minimum_cosine_target')}, "
+                    f"historical_prototype_accuracy_drop="
+                    f"{historical_feature_check.get('historical_prototype_accuracy_drop')} pp, "
+                    f"maximum_allowed_drop={historical_feature_check.get('max_accuracy_drop')} pp."
                 )
             # Historical visual prototypes remain immutable. Only the current
             # Session's novel prototypes are built and semantically calibrated.
