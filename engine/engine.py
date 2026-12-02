@@ -1386,6 +1386,7 @@ class Runner:
             raise RuntimeError("Base RD calibration produced no reference sources.")
         self._capture_base_reference_feature_anchors()
 
+    @torch.no_grad()
     def _capture_base_reference_feature_anchors(self):
         """Cache frozen-reference ViT prefix tokens and Base feature anchors once at Base completion."""
         data_manager = getattr(self, "data_manager", None)

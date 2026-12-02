@@ -165,7 +165,7 @@ class BiMC(nn.Module):
 
     @torch.no_grad()
     def collect_blockwise_cls_features(self, loader):
-        """Collect adapted layer-input CLS features and aligned frozen-reference diagnostics."""
+        """Collect adapted layer-input CLS features with stable source identities."""
         block_features, fallback_source_id = {}, 0
         moe_blocks = [
             idx for idx, block in enumerate(self.clip_model.visual.transformer.resblocks)
