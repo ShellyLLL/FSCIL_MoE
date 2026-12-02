@@ -843,6 +843,7 @@ class UnifiedDynamicMoETests(unittest.TestCase):
         def fail_after_expansion(task_id, train_loader, extract_loader, class_index, class_names, old_states):
             self.assertEqual(task_id,1)
             adapter.add_expert(session_id=1,anchor_expert_id=0,descriptor_residual_rank=2)
+            adapter.descriptors[-1].update_reference(torch.tensor([0.10,0.11,0.09,0.10]))
             adapter.set_expansion_threshold(1.75)
             model.base_enhanced_visual_prototype.add_(10.0)
             runner.base_reference_source_ids.append(999)
