@@ -110,6 +110,16 @@ class FakeCheckpointDataManager:
     def get_support_manifest(self):
         return self.support_manifest
 
+    def build_base_semantic_validation_split(self, support_shot, query_shot):
+        return {
+            "protocol_version":1,
+            "support_shot":int(support_shot),
+            "query_shot":int(query_shot),
+            "base_train_source_ids":[1,2],
+            "support_source_ids":[3],
+            "query_source_ids":[4],
+        }
+
     def get_dataloader(self, *args, **kwargs):
         return []
 
@@ -238,7 +248,20 @@ class UnifiedDynamicMoETests(unittest.TestCase):
             saver.acc_list=[80.0]
             saver.task_acc_list=[[80.0]]
             saver.session_diagnostics=[{"session":0}]
+            random.seed(37)
+            np.random.seed(37)
+            torch.manual_seed(37)
             checkpoint=saver.save_checkpoint(0,[base_state])
+            saved_payload=torch.load(checkpoint,map_location="cpu",weights_only=False)
+            expected_python_state=saved_payload["rng_state"]["python"]
+            expected_numpy_state=saved_payload["rng_state"]["numpy"]
+            expected_torch_state=saved_payload["rng_state"]["torch"]
+            random.setstate(expected_python_state)
+            expected_python_draw=random.random()
+            np.random.set_state(expected_numpy_state)
+            expected_numpy_draw=np.random.rand()
+            torch.set_rng_state(expected_torch_state)
+            expected_torch_draw=torch.rand(4)
 
             cfg.defrost()
             cfg.TRAINER.BiMC.CHECKPOINT.RESUME=str(checkpoint)
@@ -265,8 +288,21 @@ class UnifiedDynamicMoETests(unittest.TestCase):
             runner._resume_completed_session=-1
             runner._resume_state_dict_list=[]
 
+            random.seed(999)
+            np.random.seed(999)
+            torch.manual_seed(999)
             runner._load_resume_checkpoint_if_requested()
-            runner.base_semantic_validation_split=runner._resume_base_semantic_validation_split
+            runner.base_semantic_validation_split=runner.data_manager.build_base_semantic_validation_split(
+                support_shot=cfg.TRAINER.BiMC.VISUAL_MOE.SEMANTIC_CALIBRATION_SUPPORT_SHOT,
+                query_shot=cfg.TRAINER.BiMC.VISUAL_MOE.SEMANTIC_CALIBRATION_QUERY_SHOT,
+            )
+            self.assertEqual(
+                runner.base_semantic_validation_split,
+                runner._resume_base_semantic_validation_split,
+            )
+            self.assertEqual(random.random(),expected_python_draw)
+            self.assertEqual(np.random.rand(),expected_numpy_draw)
+            torch.testing.assert_close(torch.rand(4),expected_torch_draw,rtol=0,atol=0)
             self.assertEqual(runner._resume_completed_session,0)
             self.assertEqual(len(runner._resume_state_dict_list),1)
             self.assertEqual(runner.acc_list,[80.0])
