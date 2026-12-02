@@ -701,18 +701,23 @@ class VisualMoEAdapter(nn.Module):
         if not np.isfinite(gate_bias):
             raise ValueError("Incremental router gate bias must be finite.")
 
-        device, dtype = self.residual_scale.device, self.residual_scale.dtype
         historical_expert = self.experts[anchor_expert_id]
+        expert_weight = historical_expert.c_fc.weight
+        router_weight = self.router.columns[anchor_expert_id].weight
+        expert_device, expert_dtype = expert_weight.device, expert_weight.dtype
+        router_device, router_dtype = router_weight.device, router_weight.dtype
         new_expert = BottleneckExpert(
             self.d_model, hidden_dim=historical_expert.c_fc.out_features,
             dropout=expert_dropout,
-        ).to(device=device, dtype=dtype)
+        ).to(device=expert_device, dtype=expert_dtype)
         new_expert.load_state_dict(historical_expert.state_dict(), strict=True)
         new_expert.eval()
         new_descriptor = RepresentationDescriptor(
             self.d_model, self.descriptor_dim, self.descriptor_eps, self.descriptor_buffer_size
-        ).to(device=device)
-        new_router_column = nn.Linear(self.d_model, 1).to(device=device, dtype=dtype)
+        ).to(device=expert_device, dtype=torch.float32)
+        new_router_column = nn.Linear(self.d_model, 1).to(
+            device=router_device, dtype=router_dtype
+        )
         nn.init.normal_(new_router_column.weight, std=0.02)
         nn.init.constant_(new_router_column.bias, gate_bias)
         new_descriptor.initialize_from_anchor(
@@ -850,13 +855,16 @@ class VisualMoEAdapter(nn.Module):
             births.append(birth_session)
             expert_anchors.append(expert_anchor_id)
 
-        device, dtype = self.residual_scale.device, self.residual_scale.dtype
+        expert_reference = self.experts[0].c_fc.weight
+        router_reference = self.router.columns[0].weight
+        expert_device, expert_dtype = expert_reference.device, expert_reference.dtype
+        router_device, router_dtype = router_reference.device, router_reference.dtype
         self.experts, self.descriptors, self.router = experts, descriptors, router
         self.expert_birth_sessions, self.expert_anchor_ids = births, expert_anchors
         self._inference_disabled_expert_ids = frozenset()
-        self.experts.to(device=device, dtype=dtype)
-        self.router.to(device=device, dtype=dtype)
-        self.descriptors.to(device=device, dtype=torch.float32)
+        self.experts.to(device=expert_device, dtype=expert_dtype)
+        self.router.to(device=router_device, dtype=router_dtype)
+        self.descriptors.to(device=expert_device, dtype=torch.float32)
         self.freeze_all()
 
     def remove_newest_expert(self):

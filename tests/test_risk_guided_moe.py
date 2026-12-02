@@ -143,6 +143,32 @@ class UnifiedDynamicMoETests(unittest.TestCase):
         d=make_bimc(a).plan_layer_expansion(0,{0:{"cls_in":torch.randn(4,8),"labels":torch.tensor([1,1,2,2]),"source_ids":torch.tensor([1,2,3,4])}},[1,2])
         self.assertFalse(d.expand); self.assertEqual(d.triggered_sample_count,0)
 
+    def test_expert_expansion_and_topology_rebuild_preserve_mixed_precision(self):
+        source=ready_adapter()
+        source.experts.half()
+        source.router.half()
+        source.add_expert(
+            session_id=1,anchor_expert_id=0,descriptor_residual_rank=2,gate_bias_init=-4.
+        )
+        self.assertEqual(source.experts[-1].c_fc.weight.dtype,torch.float16)
+        self.assertEqual(source.router.columns[-1].weight.dtype,torch.float16)
+        tokens=torch.randn(4,3,8,dtype=torch.float16)
+        residual,_=source(tokens)
+        self.assertEqual(residual.dtype,torch.float16)
+        topology=source.export_topology()
+        state={key:value.detach().clone() for key,value in source.state_dict().items()}
+
+        restored=VisualMoEAdapter(8,num_experts=2,reduction=2,descriptor_dim=4)
+        restored.experts.half()
+        restored.router.half()
+        restored.rebuild_topology(topology)
+        restored.load_state_dict(state,strict=True)
+        self.assertEqual(restored.experts[-1].c_fc.weight.dtype,torch.float16)
+        self.assertEqual(restored.router.columns[-1].weight.dtype,torch.float16)
+        restored_residual,_=restored(tokens)
+        self.assertEqual(restored_residual.dtype,torch.float16)
+        torch.testing.assert_close(residual,restored_residual,rtol=1e-3,atol=1e-3)
+
     def test_all_experts_share_one_softmax(self):
         a=ready_adapter(); x=torch.randn(5,8)
         _,w=a.routing_outputs(x); torch.testing.assert_close(w.sum(-1),torch.ones(5))
