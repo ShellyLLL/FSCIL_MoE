@@ -213,7 +213,18 @@ class Runner:
                 result.append((block_idx, adapter))
         return result
 
+    def _assert_inference_masks_clear(self, context):
+        for block_idx, adapter in self._moe_adapters():
+            disabled = sorted(getattr(adapter, "_inference_disabled_expert_ids", ()))
+            if disabled:
+                raise RuntimeError(
+                    f"Inference-only expert mask is active in MoE block {block_idx} "
+                    f"during {context}: disabled_expert_ids={disabled}. "
+                    "Clear diagnostic masks before any FSCIL session or optimization."
+                )
+
     def _assert_moe_frozen(self, context):
+        self._assert_inference_masks_clear(context)
         for block_idx, adapter in self._moe_adapters():
             trainable = [
                 name for name, parameter in adapter.named_parameters()
@@ -2131,6 +2142,7 @@ class Runner:
         return logits, self._targets_to_columns(labels, {"class_ids": bank["global_ids"]})
 
     def train_base_task(self, task_stat, train_loader, extract_loader):
+        self._assert_inference_masks_clear("Base-session training")
         optim_cfg = self.cfg.TRAINER.BiMC.OPTIM
         loss_cfg = self.cfg.TRAINER.BiMC.LOSS
         epochs = int(_cfg_value(optim_cfg, "BASE_EPOCHS", 50))
@@ -2170,6 +2182,7 @@ class Runner:
     def train_incremental_task(self, task_id, train_loader, extract_loader, class_index,
                                current_class_name, old_states):
         """Transactional wrapper: a failed session cannot leave partial experts."""
+        self._assert_inference_masks_clear(f"incremental Session {int(task_id)}")
         snapshots = []
         rng_snapshot = self._rng_state()
         training_modes = {

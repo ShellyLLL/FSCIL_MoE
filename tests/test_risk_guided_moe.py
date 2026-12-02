@@ -197,6 +197,17 @@ class UnifiedDynamicMoETests(unittest.TestCase):
         replay=vit.forward_from_reference_prefix(prefix)
         torch.testing.assert_close(single,replay,rtol=1e-5,atol=1e-6)
 
+    def test_runner_rejects_inference_mask_before_fscil_session(self):
+        adapter=ready_adapter().eval()
+        adapter.set_inference_expert_mask([1])
+        model=make_bimc(adapter)
+        runner=Runner.__new__(Runner)
+        runner.model=runner.model_without_dp=model
+        with self.assertRaisesRegex(RuntimeError,"Clear diagnostic masks"):
+            runner._assert_inference_masks_clear("synthetic Session")
+        adapter.clear_inference_expert_mask()
+        runner._assert_inference_masks_clear("synthetic Session")
+
     def test_inference_expert_mask_rejects_gradient_enabled_forward(self):
         adapter=ready_adapter().eval()
         adapter.set_inference_expert_mask([0])
