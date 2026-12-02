@@ -222,6 +222,77 @@ class Session1DiagnosticsTests(unittest.TestCase):
         self.assertEqual(bank["global_full"].shape, (3, 2))
         self.assertNotIn("loo_valid", bank)
 
+    def test_one_shot_loo_uses_semantic_prior_instead_of_self_inclusive_visual_prototype(self):
+        cache = {
+            "features": torch.tensor([[1.0, 0.0]]),
+            "labels": torch.tensor([1]),
+            "source_ids": torch.tensor([42]),
+            "classes": torch.tensor([1]),
+            "loo_visual_prototypes": torch.tensor([[[1.0, 0.0]]]),
+            "loo_valid": torch.tensor([False]),
+        }
+
+        class DummyModel:
+            def build_leave_one_out_prototypes(self, loader, class_index):
+                return cache
+
+        runner = Runner.__new__(Runner)
+        runner.model_without_dp = DummyModel()
+        runner.device = torch.device("cpu")
+        runner._semantic_guided_visual_prototype_calibration = (
+            lambda visual, semantic, counts, old_states: (
+                visual.clone(), {"calibrated": True}
+            )
+        )
+        runner._semantic_retrieval_prior = (
+            lambda semantic, base_semantic, base_visual: (
+                torch.tensor([[0.0, 1.0]]), torch.ones(1),
+                torch.tensor([[0]]), torch.ones(1, 1),
+            )
+        )
+        old_states = [{
+            "image_proto": torch.tensor([[1.0, 0.0]]),
+            "description_proto": torch.tensor([[1.0, 0.0]]),
+            "class_ids": torch.tensor([0]),
+        }]
+        bank = runner._build_incremental_bank(
+            [], torch.tensor([1]), old_states,
+            semantic_proto=torch.tensor([[0.0, 1.0]]),
+        )
+
+        # Full support prototype is retained for independent inference queries.
+        torch.testing.assert_close(bank["novel_full"], torch.tensor([[1.0, 0.0]]))
+        # The training query's own class column must not contain its support image.
+        torch.testing.assert_close(bank["novel_loo"][0, 0], torch.tensor([0.0, 1.0]))
+        self.assertEqual(
+            bank["semantic_calibration_loo"]["one_shot_fallback"],
+            "source_exclusive_base_semantic_retrieval_prior",
+        )
+        self.assertEqual(bank["semantic_calibration_loo"]["one_shot_fallback_rows"], 1)
+
+    def test_one_shot_loo_without_semantics_fails_instead_of_leaking_support_feature(self):
+        cache = {
+            "features": torch.tensor([[1.0, 0.0]]),
+            "labels": torch.tensor([1]),
+            "source_ids": torch.tensor([42]),
+            "classes": torch.tensor([1]),
+            "loo_visual_prototypes": torch.tensor([[[1.0, 0.0]]]),
+            "loo_valid": torch.tensor([False]),
+        }
+
+        class DummyModel:
+            def build_leave_one_out_prototypes(self, loader, class_index):
+                return cache
+
+        runner = Runner.__new__(Runner)
+        runner.model_without_dp = DummyModel()
+        runner.device = torch.device("cpu")
+        with self.assertRaisesRegex(RuntimeError, "self-inclusive visual prototype fallback is forbidden"):
+            runner._build_incremental_bank(
+                [], torch.tensor([1]),
+                [{"image_proto": torch.tensor([[1.0, 0.0]]), "class_ids": [0]}],
+            )
+
     def test_support_generalization_builds_loo_with_novel_ids_not_merged_ids(self):
         support_features = torch.tensor([
             [0.0, 1.0], [0.0, 1.0], [-1.0, 0.0], [-1.0, 0.0],
