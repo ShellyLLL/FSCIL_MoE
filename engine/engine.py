@@ -223,7 +223,17 @@ class Runner:
                     "Clear diagnostic masks before any FSCIL session or optimization."
                 )
 
+    def _assert_pretrained_encoder_frozen(self, context):
+        """Fail if any pretrained CLIP parameter outside explicit visual adapters is trainable."""
+        for name, parameter in self.model_without_dp.clip_model.named_parameters():
+            if "moe_adapter" not in name and parameter.requires_grad:
+                raise RuntimeError(
+                    f"Pretrained CLIP parameter {name} is trainable during {context}; "
+                    "only explicitly inserted visual MoE adapters may be optimized."
+                )
+
     def _assert_moe_frozen(self, context):
+        self._assert_pretrained_encoder_frozen(context)
         self._assert_inference_masks_clear(context)
         for block_idx, adapter in self._moe_adapters():
             trainable = [
@@ -2365,6 +2375,7 @@ class Runner:
         return logits, self._targets_to_columns(labels, {"class_ids": bank["global_ids"]})
 
     def train_base_task(self, task_stat, train_loader, extract_loader):
+        self._assert_pretrained_encoder_frozen("Base-session training")
         self._assert_inference_masks_clear("Base-session training")
         optim_cfg = self.cfg.TRAINER.BiMC.OPTIM
         loss_cfg = self.cfg.TRAINER.BiMC.LOSS
@@ -2405,6 +2416,7 @@ class Runner:
     def train_incremental_task(self, task_id, train_loader, extract_loader, class_index,
                                current_class_name, old_states):
         """Transactional wrapper: a failed session cannot leave partial experts."""
+        self._assert_pretrained_encoder_frozen(f"incremental Session {int(task_id)}")
         self._assert_inference_masks_clear(f"incremental Session {int(task_id)}")
         snapshots = []
         rng_snapshot = self._rng_state()

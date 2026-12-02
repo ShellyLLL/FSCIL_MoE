@@ -315,6 +315,17 @@ class UnifiedDynamicMoETests(unittest.TestCase):
         self.assertEqual(len(replay_aux),1)
         self.assertIsNone(replay_aux[0]["reference_cls_in"])
 
+    def test_pretrained_clip_parameters_outside_visual_moe_are_always_frozen(self):
+        adapter=ready_adapter()
+        model=make_bimc(adapter)
+        model.clip_model.visual.proj=nn.Linear(8,8)
+        runner=Runner.__new__(Runner)
+        runner.model=runner.model_without_dp=model
+        runner._assert_pretrained_encoder_frozen("synthetic Base")
+        model.clip_model.visual.proj.weight.requires_grad_(True)
+        with self.assertRaisesRegex(RuntimeError,"only explicitly inserted visual MoE adapters may be optimized"):
+            runner._assert_pretrained_encoder_frozen("synthetic incremental")
+
     def test_runner_rejects_inference_mask_before_fscil_session(self):
         adapter=ready_adapter().eval()
         adapter.set_inference_expert_mask([1])
