@@ -477,8 +477,12 @@ class Runner:
         if not adapters:
             return {}
         totals = {
-            block: {"weight_sum": torch.zeros(adapter.num_experts),
-                    "base_top1": torch.zeros(adapter.base_expert_count), "count": 0}
+            block: {
+                "weight_sum": torch.zeros(adapter.num_experts),
+                "global_top1": torch.zeros(adapter.num_experts),
+                "base_conditional_top1": torch.zeros(adapter.base_expert_count),
+                "count": 0,
+            }
             for block, adapter in adapters.items()
         }
         self.model.eval()
@@ -489,26 +493,44 @@ class Runner:
                 weights = aux["route_weights"].detach().float().cpu()
                 item = totals[block_idx]
                 item["weight_sum"] += weights.sum(dim=0)
-                base_top1 = weights[:, :adapter.base_expert_count].argmax(dim=-1)
-                item["base_top1"] += F.one_hot(
-                    base_top1, adapter.base_expert_count).sum(dim=0)
+                global_top1 = weights.argmax(dim=-1)
+                item["global_top1"] += F.one_hot(
+                    global_top1, adapter.num_experts
+                ).sum(dim=0)
+                base_conditional_top1 = weights[:, :adapter.base_expert_count].argmax(dim=-1)
+                item["base_conditional_top1"] += F.one_hot(
+                    base_conditional_top1, adapter.base_expert_count
+                ).sum(dim=0)
                 item["count"] += weights.size(0)
         output = {}
         for block_idx, item in totals.items():
             count = max(1, item["count"])
-            means, usage = item["weight_sum"] / count, item["base_top1"] / count
+            means = item["weight_sum"] / count
+            global_usage = item["global_top1"] / count
+            base_conditional_usage = item["base_conditional_top1"] / count
             rows = []
             adapter = adapters[block_idx]
             for expert_id in range(adapter.num_experts):
                 born = adapter.expert_birth_sessions[expert_id]
                 role = "new" if current_task is not None and born == int(current_task) else "history"
+                global_top1 = float(global_usage[expert_id])
                 if expert_id < adapter.base_expert_count:
-                    rows.append(f"e{expert_id}({role},birth={born}) base_weight={means[expert_id]:.3f} "
-                                f"base_top1={usage[expert_id]:.3f}")
+                    rows.append(
+                        f"e{expert_id}({role},birth={born}) base_weight={means[expert_id]:.3f} "
+                        f"base_conditional_top1={base_conditional_usage[expert_id]:.3f} "
+                        f"global_top1={global_top1:.3f}"
+                    )
                 else:
-                    rows.append(f"e{expert_id}({role},birth={born}) gate_mean={means[expert_id]:.3f}")
+                    rows.append(
+                        f"e{expert_id}({role},birth={born}) gate_mean={means[expert_id]:.3f} "
+                        f"global_top1={global_top1:.3f}"
+                    )
             print(f"=> [Router][{tag}][B{block_idx}] " + " | ".join(rows))
-            output[block_idx] = {"mean_weight": means, "base_top1_usage": usage}
+            output[block_idx] = {
+                "mean_weight": means,
+                "global_top1_usage": global_usage,
+                "base_conditional_top1_usage": base_conditional_usage,
+            }
         return output
 
     # ------------------------------------------------------------------

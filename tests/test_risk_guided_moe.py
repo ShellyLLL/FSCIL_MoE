@@ -141,6 +141,33 @@ class UnifiedDynamicMoETests(unittest.TestCase):
         self.assertTrue(d.expand); self.assertEqual(d.triggered_sample_count,1)
         self.assertAlmostEqual(d.max_best_z,1.2); self.assertEqual(d.threshold,1.)
 
+    def test_router_diagnostics_report_global_new_expert_activation(self):
+        adapter=ready_adapter()
+        adapter.add_expert(session_id=1,anchor_expert_id=0,descriptor_residual_rank=2)
+        adapter.freeze_all()
+        model=make_bimc(adapter)
+        weights=torch.tensor([
+            [0.7,0.2,0.1],
+            [0.2,0.1,0.7],
+            [0.1,0.8,0.1],
+        ])
+        model.extract_img_feature_train=lambda images:(
+            torch.zeros(images.size(0),8),
+            [{"route_weights":weights[:images.size(0)]}],
+        )
+        runner=Runner.__new__(Runner)
+        runner.model=runner.model_without_dp=model
+        runner.device=torch.device("cpu")
+        batch={"image":torch.randn(3,8),"label":torch.tensor([0,1,2])}
+        result=runner._routing_diagnostics([batch],"synthetic",current_task=1)[0]
+        torch.testing.assert_close(
+            result["global_top1_usage"],torch.tensor([1/3,1/3,1/3])
+        )
+        torch.testing.assert_close(
+            result["base_conditional_top1_usage"],torch.tensor([2/3,1/3])
+        )
+        self.assertGreater(float(result["mean_weight"][-1]),0.0)
+
     def test_expansion_planning_scores_the_same_representation_used_to_train_rd(self):
         adapter=ready_adapter()
         adapter.set_expansion_threshold(1.0)
