@@ -75,7 +75,7 @@ def make_checkpoint_task_state(class_id, source_ids, session_id):
 def make_checkpoint_manifest():
     return {
         "version":1,"dataset_name":"cub200","seed":1,
-        "sessions":{"0":{"0":[10,11]},"1":{"1":[20,21]}},
+        "sessions":{"0":{"0":[10,11,12,13]},"1":{"1":[20,21]}},
     }
 
 
@@ -106,6 +106,7 @@ class FakeCheckpointDataManager:
 
     def load_support_manifest(self, manifest):
         self._validate_support_manifest(manifest)
+        self.support_manifest_seed=int(manifest.get("seed",1))
         self.support_manifest=manifest
 
     def get_support_manifest(self):
@@ -115,13 +116,16 @@ class FakeCheckpointDataManager:
         return []
 
     def build_base_semantic_validation_split(self, support_shot, query_shot):
+        if int(support_shot) != 1 or int(query_shot) != 1:
+            raise ValueError("synthetic checkpoint test expects one-shot Support and Query")
         return {
             "protocol_version":1,
-            "support_shot":int(support_shot),
-            "query_shot":int(query_shot),
-            "base_train_source_ids":[1,2],
-            "support_source_ids":[3],
-            "query_source_ids":[4],
+            "support_shot":1,
+            "query_shot":1,
+            "class_ids":[0],
+            "base_train_source_ids":[10,11],
+            "support_source_ids":[12],
+            "query_source_ids":[13],
         }
 
     def get_dataloader(self, *args, **kwargs):
@@ -397,6 +401,8 @@ class UnifiedDynamicMoETests(unittest.TestCase):
             cfg.TRAINER.BiMC.CHECKPOINT.DIR=directory
             cfg.TRAINER.BiMC.CHECKPOINT.RESUME=""
             cfg.TRAINER.BiMC.END_SESSION=1
+            cfg.TRAINER.BiMC.VISUAL_MOE.SEMANTIC_CALIBRATION_SUPPORT_SHOT=1
+            cfg.TRAINER.BiMC.VISUAL_MOE.SEMANTIC_CALIBRATION_QUERY_SHOT=1
             cfg.freeze()
 
             manifest=make_checkpoint_manifest()
@@ -423,10 +429,7 @@ class UnifiedDynamicMoETests(unittest.TestCase):
             saver.base_reference_feature_prototypes=F.normalize(torch.randn(1,8),dim=-1)
             saver.base_reference_class_ids=torch.tensor([0])
             saver.base_reference_accuracy_baseline=80.0
-            saver.base_semantic_validation_split={
-                "protocol_version":1,"support_shot":5,"query_shot":5,
-                "base_train_source_ids":[1,2],"support_source_ids":[3],"query_source_ids":[4],
-            }
+            saver.base_semantic_validation_split=data_manager.build_base_semantic_validation_split(1,1)
             saver.acc_list=[80.0]
             saver.task_acc_list=[[80.0]]
             saver.session_diagnostics=[{"session":0}]
@@ -525,6 +528,43 @@ class UnifiedDynamicMoETests(unittest.TestCase):
             self.assertEqual(resumed_payload["completed_session"],1)
             self.assertEqual(len(resumed_payload["task_states"]),2)
             self.assertEqual(len(resumed_payload["session_diagnostics"]),2)
+
+            # A partial incremental reference cache must not pass merely
+            # because its remaining rows are individually valid manifest rows.
+            invalid_payload=copy.deepcopy(resumed_payload)
+            cache=invalid_payload["task_states"][1]["reference_cls_by_block"][0]
+            cache["cls_in"]=cache["cls_in"][:1]
+            cache["labels"]=cache["labels"][:1]
+            cache["source_ids"]=cache["source_ids"][:1]
+            invalid_path=directory+"/invalid_reference_cache.pth"
+            torch.save(invalid_payload,invalid_path)
+            cfg.defrost()
+            cfg.TRAINER.BiMC.CHECKPOINT.RESUME=invalid_path
+            cfg.freeze()
+            invalid_runner=Runner.__new__(Runner)
+            invalid_runner.cfg=cfg
+            invalid_runner.model=invalid_runner.model_without_dp=make_bimc(ready_adapter())
+            invalid_runner.data_manager=FakeCheckpointDataManager()
+            invalid_runner.device=torch.device("cpu")
+            with self.assertRaisesRegex(ValueError,"reference CLS cache does not cover its exact source protocol"):
+                invalid_runner._load_resume_checkpoint_if_requested()
+
+            # The stored pseudo-incremental Support/Query split is part of
+            # the Base calibration contract and must match its manifest seed.
+            invalid_split_payload=copy.deepcopy(resumed_payload)
+            invalid_split_payload["base_semantic_validation_split"]["query_source_ids"]=[12]
+            invalid_split_path=directory+"/invalid_semantic_split.pth"
+            torch.save(invalid_split_payload,invalid_split_path)
+            cfg.defrost()
+            cfg.TRAINER.BiMC.CHECKPOINT.RESUME=invalid_split_path
+            cfg.freeze()
+            invalid_split_runner=Runner.__new__(Runner)
+            invalid_split_runner.cfg=cfg
+            invalid_split_runner.model=invalid_split_runner.model_without_dp=make_bimc(ready_adapter())
+            invalid_split_runner.data_manager=FakeCheckpointDataManager()
+            invalid_split_runner.device=torch.device("cpu")
+            with self.assertRaisesRegex(ValueError,"semantic-validation split does not match"):
+                invalid_split_runner._load_resume_checkpoint_if_requested()
 
     def test_incremental_wrapper_rollback_restores_parameter_trainability(self):
         adapter=ready_adapter()

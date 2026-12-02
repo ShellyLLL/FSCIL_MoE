@@ -604,6 +604,40 @@ class Runner:
                         f"Checkpoint Base support manifest reuses source id {source_id}."
                     )
                 base_source_to_class[source_id] = class_id
+
+        # The Base classifier is built only from the Base-train partition.
+        # Its semantic Support/Query sources must remain disjoint and are not
+        # valid provenance for Base prototypes or historical feature anchors.
+        self.data_manager.load_support_manifest(manifest)
+        support_shot = int(_cfg_value(
+            self._visual_moe_cfg(), "SEMANTIC_CALIBRATION_SUPPORT_SHOT", 5
+        ))
+        query_shot = int(_cfg_value(
+            self._visual_moe_cfg(), "SEMANTIC_CALIBRATION_QUERY_SHOT", 5
+        ))
+        stored_semantic_split = payload.get("base_semantic_validation_split")
+        if not isinstance(stored_semantic_split, dict):
+            raise ValueError("Checkpoint is missing its deterministic Base semantic-validation split.")
+        expected_semantic_split = self.data_manager.build_base_semantic_validation_split(
+            support_shot=support_shot, query_shot=query_shot
+        )
+        if stored_semantic_split != expected_semantic_split:
+            raise ValueError(
+                "Checkpoint Base semantic-validation split does not match the support manifest, "
+                "manifest seed and configured independent Support/Query protocol."
+            )
+        self._resume_base_semantic_validation_split = stored_semantic_split
+        base_train_source_to_class = {}
+        for raw_source_id in stored_semantic_split["base_train_source_ids"]:
+            source_id = int(raw_source_id)
+            if source_id not in base_source_to_class:
+                raise ValueError(
+                    f"Checkpoint Base-train source {source_id} is outside the Base support manifest."
+                )
+            base_train_source_to_class[source_id] = base_source_to_class[source_id]
+        if len(base_train_source_to_class) != len(stored_semantic_split["base_train_source_ids"]):
+            raise ValueError("Checkpoint Base-train source ids are duplicated.")
+
         if completed_session != len(payload["task_states"]) - 1:
             raise ValueError(
                 "Resume checkpoint has inconsistent completed_session/task_states length: "
@@ -631,6 +665,8 @@ class Runner:
         if (not self.base_reference_source_ids
                 or len(set(self.base_reference_source_ids)) != len(self.base_reference_source_ids)):
             raise ValueError("Checkpoint Base reference source ids must be non-empty and unique.")
+        if not set(self.base_reference_source_ids).issubset(base_train_source_to_class):
+            raise ValueError("Checkpoint Base reference sources must be drawn only from the Base-train partition.")
         raw_reference_cache = payload.get("base_reference_cls_features")
         if not isinstance(raw_reference_cache, dict):
             raise ValueError("Checkpoint is missing cached Base reference CLS features.")
@@ -660,7 +696,7 @@ class Runner:
                     f"Checkpoint Base reference CLS cache for block {block_idx} is malformed or misaligned."
                 )
             self._validate_checkpoint_source_rows(
-                0, base_source_to_class, source_ids, labels, "Base reference CLS cache"
+                0, base_train_source_to_class, source_ids, labels, "Base reference CLS cache"
             )
             normalized_reference_cache[block_idx] = {
                 "cls_in": cls_in.cpu().half(),
@@ -691,7 +727,7 @@ class Runner:
                     or not torch.equal(torch.unique(prefix_labels, sorted=True), expected_base_ids.sort().values)):
                 raise ValueError("Checkpoint Base reference prefix cache is malformed or misaligned.")
             self._validate_checkpoint_source_rows(
-                0, base_source_to_class, prefix_sources, prefix_labels,
+                0, base_train_source_to_class, prefix_sources, prefix_labels,
                 "Base reference prefix cache",
             )
             self.base_reference_prefix_cache = {
@@ -786,9 +822,22 @@ class Runner:
                         )
                     session_support_source_to_class[source_id] = class_id
             session_support_sources = set(session_support_source_to_class)
+            state_source_to_class = (
+                base_train_source_to_class if session_index == 0
+                else session_support_source_to_class
+            )
             support_count = torch.as_tensor(state["support_count"], dtype=torch.long).reshape(-1)
-            if support_count.numel() != class_ids.numel() or (support_count <= 0).any():
-                raise ValueError(f"Checkpoint session {session_index} has invalid per-class support counts.")
+            expected_support_count = torch.as_tensor([
+                sum(1 for value in state_source_to_class.values() if int(value) == int(class_id))
+                for class_id in class_ids.tolist()
+            ], dtype=torch.long)
+            if (support_count.numel() != class_ids.numel()
+                    or (support_count <= 0).any()
+                    or not torch.equal(support_count.cpu(), expected_support_count)):
+                raise ValueError(
+                    f"Checkpoint session {session_index} support_count does not match its "
+                    "Base-train/support-manifest source protocol."
+                )
             for key in ("image_proto", "reference_image_proto", "text_features",
                         "description_proto"):
                 prototype = torch.as_tensor(state[key]).float()
@@ -828,7 +877,7 @@ class Runner:
                         f"Checkpoint task state {session_index} block {block_idx} reference CLS cache is malformed."
                     )
                 self._validate_checkpoint_source_rows(
-                    session_index, session_support_source_to_class,
+                    session_index, state_source_to_class,
                     source_ids, labels, "reference CLS cache",
                 )
                 if session_reference_sources is None:
@@ -839,6 +888,17 @@ class Runner:
                     )
             if not session_reference_sources:
                 raise ValueError(f"Checkpoint task state {session_index} has an empty reference CLS source set.")
+            expected_reference_sources = (
+                set(self.base_reference_source_ids) if session_index == 0
+                else set(state_source_to_class)
+            )
+            if session_reference_sources != expected_reference_sources:
+                missing_sources = sorted(expected_reference_sources - session_reference_sources)
+                unexpected_sources = sorted(session_reference_sources - expected_reference_sources)
+                raise ValueError(
+                    f"Checkpoint task state {session_index} reference CLS cache does not cover "
+                    f"its exact source protocol: missing={missing_sources}, unexpected={unexpected_sources}."
+                )
             if checkpoint_support_sources.intersection(session_support_sources):
                 raise ValueError(
                     f"Checkpoint task state {session_index} reuses support sources from an earlier Session."
@@ -867,7 +927,7 @@ class Runner:
                     or torch.unique(anchor_sources).numel() != anchor_sources.numel()):
                 raise ValueError(f"Checkpoint task state {session_index} has malformed final feature anchors.")
             anchor_source_set = self._validate_checkpoint_source_rows(
-                session_index, session_support_source_to_class,
+                session_index, state_source_to_class,
                 anchor_sources, anchor_labels, "final feature anchors",
             )
             if checkpoint_anchor_sources.intersection(anchor_source_set):
@@ -927,10 +987,6 @@ class Runner:
         all_checkpoint_ids = torch.cat(checkpoint_class_ids)
         if torch.unique(all_checkpoint_ids).numel() != all_checkpoint_ids.numel():
             raise ValueError("Checkpoint task states contain duplicate global class ids.")
-        self.data_manager.load_support_manifest(manifest)
-        self._resume_base_semantic_validation_split = payload.get("base_semantic_validation_split")
-        if not isinstance(self._resume_base_semantic_validation_split, dict):
-            raise ValueError("Checkpoint is missing its deterministic Base semantic-validation split.")
         base_proto = payload.get("base_enhanced_visual_prototype")
         if base_proto is None:
             raise ValueError("Checkpoint is missing the frozen Base reference visual prototype bank.")

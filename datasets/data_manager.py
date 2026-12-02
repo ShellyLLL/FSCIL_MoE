@@ -348,6 +348,7 @@ class DatasetManager:
             with path.open('r', encoding='utf-8') as file:
                 manifest = json.load(file)
             self._validate_support_manifest(manifest)
+            self.support_manifest_seed = int(manifest.get('seed', self.support_manifest_seed))
             return manifest
 
         manifest = self._build_support_manifest()
@@ -381,6 +382,9 @@ class DatasetManager:
             raise ValueError('Unsupported support manifest version')
         if str(manifest.get('dataset_name', '')).lower() != str(self.dataset_name).lower():
             raise ValueError('Support manifest dataset_name does not match the configured dataset')
+        seed = manifest.get('seed', self.support_manifest_seed)
+        if isinstance(seed, bool) or not isinstance(seed, (int, np.integer)) or int(seed) < 0:
+            raise ValueError('Support manifest seed must be a non-negative integer')
         sessions = manifest.get('sessions')
         if not isinstance(sessions, dict):
             raise ValueError('Support manifest must contain a sessions mapping')
@@ -414,6 +418,7 @@ class DatasetManager:
     def load_support_manifest(self, manifest):
         """Install checkpointed support selections after validating source ids."""
         self._validate_support_manifest(manifest)
+        self.support_manifest_seed = int(manifest.get('seed', self.support_manifest_seed))
         self.support_manifest = json.loads(json.dumps(manifest))
         self._defer_support_manifest_until_resume = False
         # Only an automatically-derived sidecar is overwritten here.  An
