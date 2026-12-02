@@ -265,8 +265,14 @@ class Runner:
         inc = self.cfg.TRAINER.BiMC.INCREMENTAL
         opt = self.cfg.TRAINER.BiMC.OPTIM
         data = _cfg_value(self.cfg, "DATASET", None)
+        incremental_dropout = float(_cfg_value(moe, "INCREMENTAL_DROPOUT", 0.0))
+        if not np.isfinite(incremental_dropout) or abs(incremental_dropout) > 1e-12:
+            raise ValueError(
+                "INCREMENTAL_DROPOUT must be 0 because incremental support-bank and query "
+                "features share deterministic eval-mode encoder semantics."
+            )
         return {
-            "version": 24,
+            "version": 25,
             "decision": "sequential_layerwise_expand_if_any_support_sample_min_historical_rd_z_exceeds_fixed_base_layer_threshold",
             "threshold_calibration": "base_source_exclusive_reference_holdout_max_of_per_sample_min_rd_z_per_layer",
             "session_statistic": "per_sample_minimum_historical_rd_z_then_session_any_trigger",
@@ -280,10 +286,10 @@ class Runner:
             "router": "single_softmax_over_all_historical_and_new_experts_on_adapted_layer_input",
             "routing_preservation": "frozen_historical_conditional_router_distribution_invariant_plus_new_expert_mass_penalty",
             "layer_feature_preservation": "newest_gated_residual_energy_on_historical_route_and_expert_input_anchors",
-            "feature_preservation": "frozen_prefix_replay_cosine_distillation_plus_hard_acceptance_gate",
+            "feature_preservation": "frozen_prefix_replay_cosine_and_global_historical_prototype_accuracy_distillation_plus_hard_acceptance_gate",
             "historical_prototypes": "immutable_original_support_prototypes",
-            "prototype_calibration": "topk_base_semantic_retrieval_with_fixed_alpha_selected_by_independent_5shot_query",
-            "semantic_alpha_selection": "base_train_disjoint_5shot_pseudo_incremental_support_query_grid_search",
+            "prototype_calibration": "topk_base_semantic_retrieval_with_fixed_alpha_selected_by_independent_configured_shot_query",
+            "semantic_alpha_selection": "base_train_disjoint_configured_shot_pseudo_incremental_support_query_grid_search",
             "semantic_calibration_support_shot": int(_cfg_value(moe, "SEMANTIC_CALIBRATION_SUPPORT_SHOT", 5)),
             "semantic_calibration_query_shot": int(_cfg_value(moe, "SEMANTIC_CALIBRATION_QUERY_SHOT", 5)),
             "visual_moe_enabled": bool(_cfg_value(moe, "ENABLE", False)),
@@ -297,7 +303,7 @@ class Runner:
             "descriptor_denoise_scale": float(_cfg_value(moe, "DESCRIPTOR_DENOISE_SCALE", 0.05)),
             "descriptor_residual_weight": float(_cfg_value(moe, "DESCRIPTOR_RESIDUAL_WEIGHT", 1e-3)),
             "incremental_gate_bias_init": float(_cfg_value(moe, "INCREMENTAL_GATE_BIAS_INIT", -4.0)),
-            "incremental_dropout": float(_cfg_value(moe, "INCREMENTAL_DROPOUT", 0.1)),
+            "incremental_dropout": incremental_dropout,
             "semantic_temperature": float(_cfg_value(moe, "SEMANTIC_TEMPERATURE", 0.07)),
             "semantic_retrieval_top_k": int(_cfg_value(moe, "SEMANTIC_RETRIEVAL_TOP_K", 5)),
             "semantic_calibration_max_alpha": float(_cfg_value(moe, "SEMANTIC_CALIBRATION_MAX_ALPHA", 0.5)),

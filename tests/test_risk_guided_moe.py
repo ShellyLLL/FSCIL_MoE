@@ -564,6 +564,19 @@ class UnifiedDynamicMoETests(unittest.TestCase):
             _,weights=restored_adapter.routing_outputs(torch.randn(4,8))
             torch.testing.assert_close(weights.sum(-1),torch.ones(4))
 
+    def test_expansion_policy_enforces_deterministic_incremental_feature_mode(self):
+        cfg=setup_cfg("./configs/datasets/cub200.yaml","./configs/trainers/bimc.yaml")
+        runner=Runner.__new__(Runner)
+        runner.cfg=cfg
+        policy=runner._expansion_policy()
+        self.assertEqual(policy["version"],25)
+        self.assertEqual(policy["incremental_dropout"],0.0)
+        cfg.defrost()
+        cfg.TRAINER.BiMC.VISUAL_MOE.INCREMENTAL_DROPOUT=0.1
+        cfg.freeze()
+        with self.assertRaisesRegex(ValueError,"INCREMENTAL_DROPOUT must be 0"):
+            runner._expansion_policy()
+
     def test_runner_loads_checkpoint_and_runs_only_the_next_session(self):
         with tempfile.TemporaryDirectory() as directory:
             cfg=setup_cfg("./configs/datasets/cub200.yaml","./configs/trainers/bimc.yaml")
