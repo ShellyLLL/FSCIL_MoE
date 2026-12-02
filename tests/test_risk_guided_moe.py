@@ -319,6 +319,7 @@ class UnifiedDynamicMoETests(unittest.TestCase):
         adapter=ready_adapter()
         model=make_bimc(adapter)
         model.clip_model.visual.proj=nn.Linear(8,8)
+        model.clip_model.visual.proj.requires_grad_(False)
         runner=Runner.__new__(Runner)
         runner.model=runner.model_without_dp=model
         runner._assert_pretrained_encoder_frozen("synthetic Base")
