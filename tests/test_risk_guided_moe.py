@@ -281,6 +281,43 @@ class UnifiedDynamicMoETests(unittest.TestCase):
         self.assertEqual(residual.shape,tokens.shape)
         adapter.clear_inference_expert_mask()
 
+    def test_historical_layer_anchors_are_replayed_through_current_upstream_adapters(self):
+        class ReplayModel:
+            def collect_blockwise_cls_features_from_prefix(self, prefix_tokens, labels):
+                self.prefix_tokens = torch.as_tensor(prefix_tokens)
+                self.labels = torch.as_tensor(labels)
+                return {
+                    3: {
+                        "cls_in": torch.tensor([[2.0, 0.0], [4.0, 0.0], [0.0, 2.0]]),
+                        "expert_in": torch.tensor([[1.0, 0.0], [3.0, 0.0], [0.0, 3.0]]),
+                        "labels": torch.tensor([5, 5, 6]),
+                    }
+                }
+
+        runner = Runner.__new__(Runner)
+        runner.model_without_dp = ReplayModel()
+        runner.device = torch.device("cpu")
+        old_states = [{
+            "final_feature_anchors": {
+                "prefix_tokens": torch.randn(3, 1, 2),
+                "labels": torch.tensor([5, 5, 6]),
+            },
+            # Deliberately stale values: the replayed statistics must win.
+            "anchor_by_block": {
+                3: {
+                    "route_mean": torch.full((2, 2), -9.0),
+                    "route_var": torch.ones(2, 2),
+                    "expert_mean": torch.full((2, 2), -8.0),
+                    "expert_var": torch.ones(2, 2),
+                }
+            },
+        }]
+        anchors = runner._all_old_anchor_sets(old_states, 3)
+        torch.testing.assert_close(anchors["route_mean"], torch.tensor([[3.0, 0.0], [0.0, 2.0]]))
+        torch.testing.assert_close(anchors["expert_mean"], torch.tensor([[2.0, 0.0], [0.0, 3.0]]))
+        self.assertEqual(anchors["anchor_source"], "replayed_current_upstream_adapters")
+        self.assertEqual(anchors["anchor_sample_count"], 3)
+
     def test_all_experts_share_one_softmax(self):
         a=ready_adapter(); x=torch.randn(5,8)
         _,w=a.routing_outputs(x); torch.testing.assert_close(w.sum(-1),torch.ones(5))
