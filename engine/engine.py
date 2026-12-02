@@ -138,8 +138,16 @@ class Runner:
             "base_reference_feature_prototypes": self.base_reference_feature_prototypes,
             "base_reference_class_ids": self.base_reference_class_ids,
             "base_reference_accuracy_baseline": self.base_reference_accuracy_baseline,
+            "base_enhanced_visual_prototype_present": hasattr(
+                self.model_without_dp, "base_enhanced_visual_prototype"
+            ),
             "base_enhanced_visual_prototype": (
                 None if base_prototype is None else base_prototype.detach().clone()
+            ),
+            "support_manifest": (
+                self.data_manager.get_support_manifest()
+                if callable(getattr(self.data_manager, "get_support_manifest", None))
+                else None
             ),
             "state_dict_list": list(state_dict_list),
             "acc_list": list(self.acc_list),
@@ -163,8 +171,20 @@ class Runner:
         self.base_reference_class_ids = snapshot["base_reference_class_ids"]
         self.base_reference_accuracy_baseline = snapshot["base_reference_accuracy_baseline"]
         prototype = snapshot["base_enhanced_visual_prototype"]
-        if prototype is not None and hasattr(self.model_without_dp, "base_enhanced_visual_prototype"):
-            self.model_without_dp.base_enhanced_visual_prototype.copy_(prototype)
+        if snapshot["base_enhanced_visual_prototype_present"]:
+            if prototype is None:
+                raise RuntimeError("Session snapshot marks the Base prototype present but stores no tensor.")
+            current = getattr(self.model_without_dp, "base_enhanced_visual_prototype", None)
+            if torch.is_tensor(current) and current.shape == prototype.shape:
+                current.copy_(prototype)
+            else:
+                self.model_without_dp.base_enhanced_visual_prototype = prototype.detach().clone().to(self.device)
+        elif hasattr(self.model_without_dp, "base_enhanced_visual_prototype"):
+            delattr(self.model_without_dp, "base_enhanced_visual_prototype")
+        if snapshot["support_manifest"] is not None:
+            restore_manifest = getattr(self.data_manager, "load_support_manifest", None)
+            if callable(restore_manifest):
+                restore_manifest(snapshot["support_manifest"])
         state_dict_list[:] = snapshot["state_dict_list"]
         self.acc_list = list(snapshot["acc_list"])
         self.task_acc_list = list(snapshot["task_acc_list"])
