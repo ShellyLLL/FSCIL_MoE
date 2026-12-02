@@ -46,7 +46,17 @@ def make_checkpoint_task_state(class_id, source_ids, session_id):
         "description_proto":semantic.clone(),
         "support_count":torch.tensor([len(source_ids)],dtype=torch.long),
         "semantic_calibration_alpha":0.2,
-        "semantic_calibration_validation":{"available":True,"selected_alpha":0.2},
+        "semantic_calibration_validation":{
+            "available":True,"selected_alpha":0.2,"support_shot":1,"query_shot":1,
+            "support_count":1,"query_count":1,"base_class_count":1,
+            "validation_accuracy":0.5,
+            "candidate_results":[
+                {"alpha":0.0,"query_accuracy":0.4},
+                {"alpha":0.2,"query_accuracy":0.5},
+            ],
+        },
+        "calibration_alpha":torch.tensor([0.2]),
+        "semantic_confidence":torch.tensor([0.5]),
         "encoder_version":0,
         "creation_session":int(session_id),
         "anchor_by_block":{0:{
@@ -726,6 +736,21 @@ class UnifiedDynamicMoETests(unittest.TestCase):
             invalid_split_runner.device=torch.device("cpu")
             with self.assertRaisesRegex(ValueError,"semantic-validation split does not match"):
                 invalid_split_runner._load_resume_checkpoint_if_requested()
+
+            invalid_alpha_payload=copy.deepcopy(resumed_payload)
+            invalid_alpha_payload["task_states"][1]["calibration_alpha"]=torch.tensor([0.35])
+            invalid_alpha_path=directory+"/invalid_calibration_alpha.pth"
+            torch.save(invalid_alpha_payload,invalid_alpha_path)
+            cfg.defrost()
+            cfg.TRAINER.BiMC.CHECKPOINT.RESUME=invalid_alpha_path
+            cfg.freeze()
+            invalid_alpha_runner=Runner.__new__(Runner)
+            invalid_alpha_runner.cfg=cfg
+            invalid_alpha_runner.model=invalid_alpha_runner.model_without_dp=make_bimc(ready_adapter())
+            invalid_alpha_runner.data_manager=FakeCheckpointDataManager()
+            invalid_alpha_runner.device=torch.device("cpu")
+            with self.assertRaisesRegex(ValueError,"calibration alpha does not match the Base"):
+                invalid_alpha_runner._load_resume_checkpoint_if_requested()
 
     def test_incremental_wrapper_rollback_restores_parameter_trainability(self):
         adapter=ready_adapter()

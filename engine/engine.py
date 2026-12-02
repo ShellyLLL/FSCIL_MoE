@@ -835,6 +835,70 @@ class Runner:
                 raise ValueError(
                     f"Checkpoint session {session_index} class ids do not match the configured FSCIL split."
                 )
+            if session_index == 0:
+                validation = state.get("semantic_calibration_validation")
+                support_shot = int(_cfg_value(
+                    self._visual_moe_cfg(), "SEMANTIC_CALIBRATION_SUPPORT_SHOT", 5
+                ))
+                query_shot = int(_cfg_value(
+                    self._visual_moe_cfg(), "SEMANTIC_CALIBRATION_QUERY_SHOT", 5
+                ))
+                max_alpha = float(_cfg_value(
+                    self._visual_moe_cfg(), "SEMANTIC_CALIBRATION_MAX_ALPHA", 0.5
+                ))
+                if not isinstance(validation, dict) or validation.get("available") is not True:
+                    raise ValueError("Checkpoint Base semantic alpha lacks independent Support/Query evidence.")
+                if (int(validation.get("support_shot", -1)) != support_shot
+                        or int(validation.get("query_shot", -1)) != query_shot
+                        or int(validation.get("support_count", -1)) != support_shot * class_ids.numel()
+                        or int(validation.get("query_count", -1)) != query_shot * class_ids.numel()
+                        or int(validation.get("base_class_count", -1)) != class_ids.numel()):
+                    raise ValueError("Checkpoint Base semantic calibration evidence does not match the configured protocol.")
+                validation_accuracy = float(validation.get("validation_accuracy", float("nan")))
+                selected_alpha = float(validation.get("selected_alpha", float("nan")))
+                candidates = validation.get("candidate_results")
+                if (not np.isfinite(validation_accuracy) or not 0.0 <= validation_accuracy <= 1.0
+                        or not np.isfinite(selected_alpha) or abs(selected_alpha - calibrated_alpha) > 1e-6
+                        or not isinstance(candidates, list) or not candidates):
+                    raise ValueError("Checkpoint Base semantic calibration evidence is malformed.")
+                candidate_pairs = []
+                for candidate in candidates:
+                    candidate_alpha = float(candidate.get("alpha", float("nan")))
+                    candidate_accuracy = float(candidate.get("query_accuracy", float("nan")))
+                    if (not np.isfinite(candidate_alpha) or not 0.0 <= candidate_alpha <= max_alpha
+                            or not np.isfinite(candidate_accuracy) or not 0.0 <= candidate_accuracy <= 1.0):
+                        raise ValueError("Checkpoint Base semantic calibration candidate is invalid.")
+                    candidate_pairs.append((candidate_alpha, candidate_accuracy))
+                best_accuracy = max(value for _, value in candidate_pairs)
+                best_alpha = min(alpha for alpha, value in candidate_pairs if value >= best_accuracy - 1e-12)
+                if (abs(validation_accuracy - best_accuracy) > 1e-6
+                        or abs(selected_alpha - best_alpha) > 1e-6):
+                    raise ValueError("Checkpoint Base semantic alpha is not the best recorded independent-Query candidate.")
+            else:
+                calibration_alpha = torch.as_tensor(
+                    state.get("calibration_alpha"), dtype=torch.float32
+                ).reshape(-1)
+                semantic_confidence = torch.as_tensor(
+                    state.get("semantic_confidence"), dtype=torch.float32
+                ).reshape(-1)
+                if (calibration_alpha.numel() != class_ids.numel()
+                        or not torch.isfinite(calibration_alpha).all()
+                        or (calibration_alpha < 0).any() or (calibration_alpha > 1).any()
+                        or not torch.allclose(
+                            calibration_alpha,
+                            torch.full_like(calibration_alpha, calibrated_alpha),
+                            rtol=0.0, atol=1e-6,
+                        )):
+                    raise ValueError(
+                        f"Checkpoint incremental Session {session_index} calibration alpha "
+                        "does not match the Base independently validated fixed alpha."
+                    )
+                if (semantic_confidence.numel() != class_ids.numel()
+                        or not torch.isfinite(semantic_confidence).all()
+                        or (semantic_confidence < 0).any() or (semantic_confidence > 1).any()):
+                    raise ValueError(
+                        f"Checkpoint incremental Session {session_index} semantic confidence is malformed."
+                    )
             checkpoint_class_ids.append(class_ids)
             session_manifest = manifest["sessions"][str(session_index)]
             expected_manifest_classes = {str(int(value)) for value in class_ids.tolist()}
@@ -2136,7 +2200,7 @@ class Runner:
 
     @torch.no_grad()
     def _calibrate_semantic_alpha(self, base_state, support_loader, query_loader):
-        """Select one fixed alpha on Base-train-disjoint 5-shot Support/Query episodes."""
+        """Select one fixed alpha on Base-train-disjoint configured-shot Support/Query episodes."""
         configured_max = float(_cfg_value(self._visual_moe_cfg(), "SEMANTIC_CALIBRATION_MAX_ALPHA", 0.5))
         support_shot = int(_cfg_value(self._visual_moe_cfg(), "SEMANTIC_CALIBRATION_SUPPORT_SHOT", 5))
         query_shot = int(_cfg_value(self._visual_moe_cfg(), "SEMANTIC_CALIBRATION_QUERY_SHOT", 5))
@@ -2202,7 +2266,7 @@ class Runner:
                 best_alpha, best_accuracy = alpha, accuracy
         diagnostics = {
             "available": True,
-            "method": "independent_base_train_disjoint_5shot_support_query",
+            "method": "independent_base_train_disjoint_configured_shot_support_query",
             "selected_alpha": float(best_alpha),
             "validation_accuracy": float(best_accuracy),
             "support_shot": int(support_shot),
