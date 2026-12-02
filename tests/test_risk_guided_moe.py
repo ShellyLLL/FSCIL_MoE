@@ -340,6 +340,43 @@ class UnifiedDynamicMoETests(unittest.TestCase):
             self.assertEqual(len(resumed_payload["task_states"]),2)
             self.assertEqual(len(resumed_payload["session_diagnostics"]),2)
 
+    def test_transaction_rollback_removes_new_prototype_and_restores_manifest(self):
+        adapter=ready_adapter()
+        adapter.set_expansion_threshold(0.625)
+        adapter.freeze_all()
+        model=make_bimc(adapter)
+        self.assertFalse(hasattr(model,"base_enhanced_visual_prototype"))
+        manifest=make_checkpoint_manifest()
+        data_manager=FakeCheckpointDataManager(manifest)
+        runner=Runner.__new__(Runner)
+        runner.model=runner.model_without_dp=model
+        runner.data_manager=data_manager
+        runner.device=torch.device("cpu")
+        runner.base_reference_source_ids=[10,11]
+        runner.base_reference_cls_features={}
+        runner.base_reference_prefix_cache=None
+        runner.base_reference_feature_prototypes=None
+        runner.base_reference_class_ids=None
+        runner.base_reference_accuracy_baseline=None
+        runner.acc_list=[]
+        runner.task_acc_list=[]
+        runner.session_diagnostics=[]
+        state_list=[]
+        snapshot=runner._snapshot_session_transaction(state_list)
+
+        model.base_enhanced_visual_prototype=torch.randn(3,8)
+        adapter.add_expert(session_id=1,anchor_expert_id=0,descriptor_residual_rank=2)
+        data_manager.support_manifest=make_checkpoint_manifest()
+        data_manager.support_manifest["sessions"]["1"]["1"]=[999,1000]
+        runner.base_reference_source_ids.append(999)
+
+        runner._restore_session_transaction(snapshot,state_list)
+        self.assertFalse(hasattr(model,"base_enhanced_visual_prototype"))
+        self.assertEqual(adapter.num_experts,2)
+        self.assertAlmostEqual(adapter.get_expansion_threshold(),0.625,places=6)
+        self.assertEqual(data_manager.get_support_manifest(),manifest)
+        self.assertEqual(runner.base_reference_source_ids,[10,11])
+
     def test_checkpoint_publish_failure_rolls_back_completed_session_metrics(self):
         cfg=setup_cfg("./configs/datasets/cub200.yaml","./configs/trainers/bimc.yaml")
         cfg.defrost()
