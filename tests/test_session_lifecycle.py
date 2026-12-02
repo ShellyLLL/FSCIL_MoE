@@ -253,6 +253,8 @@ class SessionLifecycleTests(unittest.TestCase):
             self.assertEqual(history["prototype_feature_mode"], "deterministic_eval_with_query_gradients")
             self.assertEqual(history["prototype_refreshes_per_epoch"], [2,2])
             self.assertEqual(history["prototype_encoder_steps_per_epoch"], [[0,1],[2,3]])
+            self.assertEqual(history["historical_anchor_source"], "replayed_current_upstream_adapters")
+            self.assertEqual(history["historical_anchor_sample_count"], 2)
             self.assertNotIn("rd_loss", history)
             self.assertGreaterEqual(history["rd_effective_reference_count"], 1.0)
 
@@ -271,6 +273,9 @@ class SessionLifecycleTests(unittest.TestCase):
         self.assertEqual(len(result2["expanded"]), 2)
         self.assertTrue(all(item["expert_anchor_id"] == 2 for item in result2["expanded"]))
         self.assertTrue(all(item["descriptor_anchor_id"] == 2 for item in result2["expanded"]))
+        for history in result2["training"].values():
+            self.assertEqual(history["historical_anchor_source"], "replayed_current_upstream_adapters")
+            self.assertEqual(history["historical_anchor_sample_count"], 6)
         for _, adapter in runner._moe_adapters():
             self.assertEqual(adapter.num_experts, 4)
             self.assertTrue(all(not p.requires_grad for p in adapter.parameters()))
