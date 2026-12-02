@@ -1,10 +1,12 @@
 """Regression tests for unified Softmax routing and sample-wise RD expansion."""
 import unittest
 import tempfile
+import random
 from types import SimpleNamespace
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from datasets.data_manager import DatasetManager
 from engine.engine import Runner
 from main import setup_cfg
@@ -23,6 +25,94 @@ def make_bimc(adapter):
     vis=nn.Module(); vis.transformer=tr
     m.clip_model=nn.Module(); m.clip_model.visual=vis; m.device=torch.device("cpu")
     return m
+
+
+def make_checkpoint_task_state(class_id, source_ids, session_id):
+    class_ids=torch.tensor([int(class_id)],dtype=torch.long)
+    labels=torch.full((len(source_ids),),int(class_id),dtype=torch.long)
+    proto=F.normalize(torch.randn(1,8),dim=-1)
+    semantic=F.normalize(torch.randn(1,8),dim=-1)
+    route_mean=torch.randn(1,8)
+    route_var=torch.rand(1,8)+0.1
+    expert_mean=torch.randn(1,8)
+    expert_var=torch.rand(1,8)+0.1
+    sources=torch.tensor(source_ids,dtype=torch.long)
+    return {
+        "class_ids":class_ids,
+        "image_proto":proto,
+        "reference_image_proto":F.normalize(torch.randn(1,8),dim=-1),
+        "text_features":semantic,
+        "description_proto":semantic.clone(),
+        "support_count":torch.tensor([len(source_ids)],dtype=torch.long),
+        "semantic_calibration_alpha":0.2,
+        "semantic_calibration_validation":{"available":True,"selected_alpha":0.2},
+        "encoder_version":0,
+        "creation_session":int(session_id),
+        "anchor_by_block":{0:{
+            "class_ids":class_ids.clone(),
+            "route_mean":route_mean,
+            "route_var":route_var,
+            "expert_mean":expert_mean,
+            "expert_var":expert_var,
+        }},
+        "reference_cls_by_block":{0:{
+            "cls_in":torch.randn(len(source_ids),8),
+            "labels":labels.clone(),
+            "source_ids":sources.clone(),
+        }},
+        "final_feature_anchors":{
+            "prefix_tokens":torch.randn(len(source_ids),1,8),
+            "final_features":F.normalize(torch.randn(len(source_ids),8),dim=-1),
+            "source_ids":sources.clone(),
+            "labels":labels.clone(),
+            "class_ids":class_ids.clone(),
+            "session_id":int(session_id),
+        },
+    }
+
+
+def make_checkpoint_manifest():
+    return {
+        "version":1,"dataset_name":"cub200","seed":1,
+        "sessions":{"0":{"0":[10,11]},"1":{"1":[20,21]}},
+    }
+
+
+class FakeCheckpointDataManager:
+    def __init__(self, manifest=None):
+        self.num_tasks=2
+        self.class_index_in_task=[np.asarray([0]),np.asarray([1])]
+        self.class_names=["base","novel"]
+        self.support_manifest=manifest or make_checkpoint_manifest()
+
+    def _validate_support_manifest(self, manifest):
+        if manifest.get("version") != 1 or manifest.get("dataset_name") != "cub200":
+            raise ValueError("invalid synthetic support manifest")
+        expected=[{"0"},{"1"}]
+        sessions=manifest.get("sessions",{})
+        for index,classes in enumerate(expected):
+            current=sessions.get(str(index))
+            if not isinstance(current,dict) or set(current) != classes:
+                raise ValueError("synthetic support manifest class mismatch")
+        all_sources=[
+            int(source)
+            for session in sessions.values()
+            for sources in session.values()
+            for source in sources
+        ]
+        if len(all_sources) != len(set(all_sources)):
+            raise ValueError("synthetic support manifest source reuse")
+
+    def load_support_manifest(self, manifest):
+        self._validate_support_manifest(manifest)
+        self.support_manifest=manifest
+
+    def get_support_manifest(self):
+        return self.support_manifest
+
+    def get_dataloader(self, *args, **kwargs):
+        return []
+
 
 class UnifiedDynamicMoETests(unittest.TestCase):
     def test_single_sample_triggers_session_expansion(self):
@@ -110,6 +200,183 @@ class UnifiedDynamicMoETests(unittest.TestCase):
             self.assertEqual(restored_adapter.num_experts,3)
             _,weights=restored_adapter.routing_outputs(torch.randn(4,8))
             torch.testing.assert_close(weights.sum(-1),torch.ones(4))
+
+    def test_runner_loads_checkpoint_and_runs_only_the_next_session(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cfg=setup_cfg("./configs/datasets/cub200.yaml","./configs/trainers/bimc.yaml")
+            cfg.defrost()
+            cfg.TRAINER.BiMC.CHECKPOINT.ENABLE=True
+            cfg.TRAINER.BiMC.CHECKPOINT.DIR=directory
+            cfg.TRAINER.BiMC.CHECKPOINT.RESUME=""
+            cfg.TRAINER.BiMC.END_SESSION=1
+            cfg.freeze()
+
+            manifest=make_checkpoint_manifest()
+            data_manager=FakeCheckpointDataManager(manifest)
+            adapter=ready_adapter()
+            adapter.set_expansion_threshold(0.875)
+            adapter.freeze_all()
+            model=make_bimc(adapter)
+            base_state=make_checkpoint_task_state(0,[10,11],0)
+            model.base_enhanced_visual_prototype=base_state["image_proto"].clone()
+
+            saver=Runner.__new__(Runner)
+            saver.cfg=cfg
+            saver.model=saver.model_without_dp=model
+            saver.data_manager=data_manager
+            saver.device=torch.device("cpu")
+            saver.base_reference_source_ids=[10,11]
+            saver.base_reference_cls_features=base_state["reference_cls_by_block"]
+            saver.base_reference_prefix_cache=None
+            saver.base_reference_feature_prototypes=None
+            saver.base_reference_class_ids=None
+            saver.base_reference_accuracy_baseline=None
+            saver.base_semantic_validation_split={
+                "protocol_version":1,"support_shot":5,"query_shot":5,
+                "base_train_source_ids":[1,2],"support_source_ids":[3],"query_source_ids":[4],
+            }
+            saver.acc_list=[80.0]
+            saver.task_acc_list=[[80.0]]
+            saver.session_diagnostics=[{"session":0}]
+            checkpoint=saver.save_checkpoint(0,[base_state])
+
+            cfg.defrost()
+            cfg.TRAINER.BiMC.CHECKPOINT.RESUME=str(checkpoint)
+            cfg.freeze()
+            restored_adapter=ready_adapter()
+            restored_adapter.set_expansion_threshold(0.1)
+            restored_adapter.freeze_all()
+            restored_model=make_bimc(restored_adapter)
+            runner=Runner.__new__(Runner)
+            runner.cfg=cfg
+            runner.model=runner.model_without_dp=restored_model
+            runner.data_manager=FakeCheckpointDataManager()
+            runner.device=torch.device("cpu")
+            runner.acc_list=[]
+            runner.task_acc_list=[]
+            runner.session_diagnostics=[]
+            runner.base_reference_source_ids=[]
+            runner.base_reference_cls_features={}
+            runner.base_reference_prefix_cache=None
+            runner.base_reference_feature_prototypes=None
+            runner.base_reference_class_ids=None
+            runner.base_reference_accuracy_baseline=None
+            runner.base_semantic_validation_split=None
+            runner._resume_completed_session=-1
+            runner._resume_state_dict_list=[]
+
+            runner._load_resume_checkpoint_if_requested()
+            runner.base_semantic_validation_split=runner._resume_base_semantic_validation_split
+            self.assertEqual(runner._resume_completed_session,0)
+            self.assertEqual(len(runner._resume_state_dict_list),1)
+            self.assertEqual(runner.acc_list,[80.0])
+            self.assertEqual(runner.task_acc_list,[[80.0]])
+            self.assertEqual(runner.base_reference_source_ids,[10,11])
+            restored=runner._adapter_by_block(0)
+            self.assertEqual(restored.num_experts,2)
+            self.assertAlmostEqual(restored.get_expansion_threshold(),0.875,places=6)
+            self.assertTrue(all(not p.requires_grad for p in restored.parameters()))
+
+            calls=[]
+            next_state=make_checkpoint_task_state(1,[20,21],1)
+            def train_next(task_id, train_loader, extract_loader, class_index, class_names, old_states):
+                calls.append(int(task_id))
+                self.assertEqual(len(old_states),1)
+                self.assertEqual(old_states[0]["class_ids"].tolist(),[0])
+                return {"task_state":next_state,"decisions":[],"expanded":[],"reused":[],"training":{}}
+            runner._log_expert_topology=lambda *args,**kwargs:None
+            runner._routing_diagnostics=lambda *args,**kwargs:{0:{"checked":True}}
+            runner.train_incremental_task=train_next
+            runner._base_reference_feature_diagnostics=lambda state:{}
+            runner._historical_feature_anchor_diagnostics=lambda states:{}
+            runner.inference_task_bilevel=lambda task_id,merged:{
+                "mean_acc":75.0,"base_avg_acc":80.0,"inc_avg_acc":70.0,
+                "harmonic_acc":74.6667,"task_acc":[80.0,70.0],
+            }
+            runner.run()
+            self.assertEqual(calls,[1])
+            self.assertEqual(runner.acc_list,[80.0,75.0])
+            self.assertEqual(len(runner.task_acc_list),2)
+            resumed_payload=torch.load(
+                directory+"/session_01.pth",map_location="cpu",weights_only=False
+            )
+            self.assertEqual(resumed_payload["completed_session"],1)
+            self.assertEqual(len(resumed_payload["task_states"]),2)
+            self.assertEqual(len(resumed_payload["session_diagnostics"]),2)
+
+    def test_run_rolls_back_all_session_mutations_and_rng_after_failure(self):
+        cfg=setup_cfg("./configs/datasets/cub200.yaml","./configs/trainers/bimc.yaml")
+        cfg.defrost()
+        cfg.TRAINER.BiMC.CHECKPOINT.ENABLE=False
+        cfg.TRAINER.BiMC.END_SESSION=1
+        cfg.freeze()
+        adapter=ready_adapter()
+        adapter.set_expansion_threshold(0.875)
+        adapter.freeze_all()
+        model=make_bimc(adapter)
+        model.base_enhanced_visual_prototype=torch.randn(1,8)
+        base_state=make_checkpoint_task_state(0,[10,11],0)
+        runner=Runner.__new__(Runner)
+        runner.cfg=cfg
+        runner.model=runner.model_without_dp=model
+        runner.data_manager=FakeCheckpointDataManager()
+        runner.device=torch.device("cpu")
+        runner.acc_list=[80.0]
+        runner.task_acc_list=[[80.0]]
+        runner.session_diagnostics=[{"session":0}]
+        runner.base_reference_source_ids=[10,11]
+        runner.base_reference_cls_features=base_state["reference_cls_by_block"]
+        runner.base_reference_prefix_cache=None
+        runner.base_reference_feature_prototypes=None
+        runner.base_reference_class_ids=None
+        runner.base_reference_accuracy_baseline=None
+        runner._resume_completed_session=0
+        runner._resume_state_dict_list=[base_state]
+        topology_before=adapter.export_topology()
+        state_before={key:value.detach().clone() for key,value in adapter.state_dict().items()}
+        prototype_before=model.base_enhanced_visual_prototype.clone()
+        python_rng_before=random.getstate()
+        numpy_rng_before=np.random.get_state()
+        torch_rng_before=torch.get_rng_state().clone()
+
+        def fail_after_expansion(task_id, train_loader, extract_loader, class_index, class_names, old_states):
+            self.assertEqual(task_id,1)
+            adapter.add_expert(session_id=1,anchor_expert_id=0,descriptor_residual_rank=2)
+            adapter.set_expansion_threshold(1.75)
+            model.base_enhanced_visual_prototype.add_(10.0)
+            runner.base_reference_source_ids.append(999)
+            runner.acc_list.append(999.0)
+            runner.task_acc_list.append([999.0,999.0])
+            runner.session_diagnostics.append({"session":999})
+            random.random()
+            np.random.rand()
+            torch.rand(5)
+            raise RuntimeError("synthetic failure after expert expansion")
+
+        runner._log_expert_topology=lambda *args,**kwargs:None
+        runner._routing_diagnostics=lambda *args,**kwargs:{}
+        runner.train_incremental_task=fail_after_expansion
+        with self.assertRaisesRegex(RuntimeError,"synthetic failure after expert expansion"):
+            runner.run()
+
+        self.assertEqual(adapter.export_topology(),topology_before)
+        self.assertEqual(adapter.num_experts,2)
+        self.assertAlmostEqual(adapter.get_expansion_threshold(),0.875,places=6)
+        for key,value in adapter.state_dict().items():
+            torch.testing.assert_close(value,state_before[key],rtol=0,atol=0)
+        self.assertTrue(all(not parameter.requires_grad for parameter in adapter.parameters()))
+        self.assertFalse(adapter.training)
+        torch.testing.assert_close(model.base_enhanced_visual_prototype,prototype_before,rtol=0,atol=0)
+        self.assertEqual(runner.base_reference_source_ids,[10,11])
+        self.assertEqual(runner.acc_list,[80.0])
+        self.assertEqual(runner.task_acc_list,[[80.0]])
+        self.assertEqual(runner.session_diagnostics,[{"session":0}])
+        self.assertEqual(random.getstate(),python_rng_before)
+        numpy_rng_after=np.random.get_state()
+        self.assertEqual(numpy_rng_after[0],numpy_rng_before[0])
+        np.testing.assert_array_equal(numpy_rng_after[1],numpy_rng_before[1])
+        self.assertEqual(numpy_rng_after[2:],numpy_rng_before[2:])
+        torch.testing.assert_close(torch.get_rng_state(),torch_rng_before,rtol=0,atol=0)
 
     def test_topology_and_state_roundtrip_restore_threshold_and_global_router(self):
         source=ready_adapter()
