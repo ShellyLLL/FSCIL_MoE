@@ -578,6 +578,16 @@ class Runner:
         # Validate the checkpoint's complete support protocol before using it
         # to verify cached reference and feature-anchor source identities.
         self.data_manager._validate_support_manifest(manifest)
+        base_source_to_class = {}
+        for class_key, raw_source_ids in manifest["sessions"]["0"].items():
+            class_id = int(class_key)
+            for raw_source_id in raw_source_ids:
+                source_id = int(raw_source_id)
+                if source_id in base_source_to_class:
+                    raise ValueError(
+                        f"Checkpoint Base support manifest reuses source id {source_id}."
+                    )
+                base_source_to_class[source_id] = class_id
         if completed_session != len(payload["task_states"]) - 1:
             raise ValueError(
                 "Resume checkpoint has inconsistent completed_session/task_states length: "
@@ -633,6 +643,9 @@ class Runner:
                 raise ValueError(
                     f"Checkpoint Base reference CLS cache for block {block_idx} is malformed or misaligned."
                 )
+            self._validate_checkpoint_source_rows(
+                0, base_source_to_class, source_ids, labels, "Base reference CLS cache"
+            )
             normalized_reference_cache[block_idx] = {
                 "cls_in": cls_in.cpu().half(),
                 "labels": labels.cpu(),
@@ -661,6 +674,10 @@ class Runner:
                     or not torch.equal(prefix_sources, expected_sources)
                     or not torch.equal(torch.unique(prefix_labels, sorted=True), expected_base_ids.sort().values)):
                 raise ValueError("Checkpoint Base reference prefix cache is malformed or misaligned.")
+            self._validate_checkpoint_source_rows(
+                0, base_source_to_class, prefix_sources, prefix_labels,
+                "Base reference prefix cache",
+            )
             self.base_reference_prefix_cache = {
                 "prefix_tokens": prefix_tokens.cpu().half(),
                 "labels": prefix_labels.cpu(),

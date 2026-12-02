@@ -89,6 +89,11 @@ class CheckpointSourceIdentityTests(unittest.TestCase):
         self.assertEqual(reference_sources, {10, 20})
         self.assertEqual(anchor_sources, {11, 21})
         self.assertTrue(reference_sources.isdisjoint(anchor_sources))
+        with self.assertRaisesRegex(ValueError, "outside its support manifest"):
+            Runner._validate_checkpoint_source_rows(
+                0, source_to_class, torch.tensor([10, 99]), torch.tensor([0, 0]),
+                "Base reference CLS cache",
+            )
 
     def test_rejects_anchor_sources_outside_manifest(self):
         source_to_class = {10: 0, 20: 1}
