@@ -2648,6 +2648,12 @@ class Runner:
                 "rd_reference_source_ids": sorted(int(value) for value in rd_reference_sources.tolist()),
                 "rd_fit_reference_source_overlap": int(rd_fit_reference_overlap),
                 "rd_one_shot_fallback_classes": list(one_shot_rd_classes),
+                "historical_anchor_source": str(
+                    historical_anchor_sets.get("anchor_source", "stored_session_statistics")
+                ),
+                "historical_anchor_sample_count": int(
+                    historical_anchor_sets.get("anchor_sample_count", 0)
+                ),
                 "rd_fit_source_count_by_class": {
                     int(class_id): int(rd_fit_y.eq(int(class_id)).sum().item())
                     for class_id in torch.unique(rd_fit_y, sorted=True).tolist()
