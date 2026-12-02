@@ -22,7 +22,7 @@ def make_bimc(adapter):
     m=BiMC.__new__(BiMC); nn.Module.__init__(m)
     block=nn.Module(); block.moe_adapter=adapter
     tr=nn.Module(); tr.resblocks=nn.ModuleList([block])
-    vis=nn.Module(); vis.transformer=tr
+    vis=nn.Module(); vis.transformer=tr; vis.output_dim=8
     m.clip_model=nn.Module(); m.clip_model.visual=vis; m.device=torch.device("cpu")
     return m
 
@@ -109,6 +109,9 @@ class FakeCheckpointDataManager:
 
     def get_support_manifest(self):
         return self.support_manifest
+
+    def get_base_source_dataloader(self, source_ids):
+        return []
 
     def build_base_semantic_validation_split(self, support_shot, query_shot):
         return {
@@ -237,10 +240,14 @@ class UnifiedDynamicMoETests(unittest.TestCase):
             saver.device=torch.device("cpu")
             saver.base_reference_source_ids=[10,11]
             saver.base_reference_cls_features=base_state["reference_cls_by_block"]
-            saver.base_reference_prefix_cache=None
-            saver.base_reference_feature_prototypes=None
-            saver.base_reference_class_ids=None
-            saver.base_reference_accuracy_baseline=None
+            saver.base_reference_prefix_cache={
+                "prefix_tokens":torch.randn(2,1,8),
+                "labels":torch.tensor([0,0]),
+                "source_ids":torch.tensor([10,11]),
+            }
+            saver.base_reference_feature_prototypes=F.normalize(torch.randn(1,8),dim=-1)
+            saver.base_reference_class_ids=torch.tensor([0])
+            saver.base_reference_accuracy_baseline=80.0
             saver.base_semantic_validation_split={
                 "protocol_version":1,"support_shot":5,"query_shot":5,
                 "base_train_source_ids":[1,2],"support_source_ids":[3],"query_source_ids":[4],
@@ -308,6 +315,10 @@ class UnifiedDynamicMoETests(unittest.TestCase):
             self.assertEqual(runner.acc_list,[80.0])
             self.assertEqual(runner.task_acc_list,[[80.0]])
             self.assertEqual(runner.base_reference_source_ids,[10,11])
+            self.assertEqual(runner.base_reference_prefix_cache["source_ids"].tolist(),[10,11])
+            self.assertEqual(runner.base_reference_class_ids.tolist(),[0])
+            self.assertAlmostEqual(runner.base_reference_accuracy_baseline,80.0,places=6)
+            self.assertEqual(runner.base_reference_feature_prototypes.shape,(1,8))
             restored=runner._adapter_by_block(0)
             self.assertEqual(restored.num_experts,2)
             self.assertAlmostEqual(restored.get_expansion_threshold(),0.875,places=6)
