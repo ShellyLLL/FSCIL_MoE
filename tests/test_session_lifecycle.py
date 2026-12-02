@@ -39,8 +39,8 @@ class TinyCLIP(nn.Module):
     def extract_reference_prefix_tokens(self, images):
         return images.detach().unsqueeze(1)
 
-    def extract_img_feature_from_reference_prefix(self, prefix):
-        return self.encode_image(prefix[:, 0, :])
+    def extract_img_feature_from_reference_prefix(self, prefix, return_moe_aux=False):
+        return self.encode_image(prefix[:, 0, :], return_moe_aux=return_moe_aux)
 
     def encode_image(self, images, return_moe_aux=False, return_reference=False):
         tokens = torch.stack([images.float(), images.float().roll(1, dims=-1)], dim=0)
