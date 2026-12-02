@@ -155,7 +155,9 @@ class Runner:
             "task_acc_list": list(self.task_acc_list),
             "session_diagnostics": list(self.session_diagnostics),
             "rng_state": self._rng_state(),
-            "training_modes": {id(module): bool(module.training) for module in self.model.modules()},
+            "training_modes": {
+                name: bool(module.training) for name, module in self.model.named_modules()
+            },
         }
 
     def _restore_session_transaction(self, snapshot, state_dict_list):
@@ -197,8 +199,8 @@ class Runner:
         self.task_acc_list = list(snapshot["task_acc_list"])
         self.session_diagnostics = list(snapshot["session_diagnostics"])
         self._restore_rng_state(snapshot["rng_state"])
-        for module in self.model.modules():
-            module.training = snapshot["training_modes"].get(id(module), False)
+        for name, module in self.model.named_modules():
+            module.training = snapshot["training_modes"].get(name, False)
 
     def _moe_adapters(self):
         result = []
@@ -2167,7 +2169,9 @@ class Runner:
         """Transactional wrapper: a failed session cannot leave partial experts."""
         snapshots = []
         rng_snapshot = self._rng_state()
-        training_modes = {id(module): bool(module.training) for module in self.model.modules()}
+        training_modes = {
+            name: bool(module.training) for name, module in self.model.named_modules()
+        }
         for block_idx, adapter in self._moe_adapters():
             snapshots.append((
                 int(block_idx), adapter.export_topology(),
@@ -2236,8 +2240,8 @@ class Runner:
                     parameter.requires_grad_(requires_grad_state[name])
                     parameter.grad = None
             self._restore_rng_state(rng_snapshot)
-            for module in self.model.modules():
-                module.training = training_modes.get(id(module), False)
+            for name, module in self.model.named_modules():
+                module.training = training_modes.get(name, False)
             raise
 
     def _train_reused_router(self, block_idx, reference_features):

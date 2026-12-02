@@ -197,6 +197,17 @@ class UnifiedDynamicMoETests(unittest.TestCase):
         replay=vit.forward_from_reference_prefix(prefix)
         torch.testing.assert_close(single,replay,rtol=1e-5,atol=1e-6)
 
+    def test_inference_expert_mask_rejects_gradient_enabled_forward(self):
+        adapter=ready_adapter().eval()
+        adapter.set_inference_expert_mask([0])
+        tokens=torch.randn(3,2,8)
+        with self.assertRaisesRegex(RuntimeError,"gradient-enabled forwards"):
+            adapter(tokens)
+        with torch.no_grad():
+            residual,_=adapter(tokens)
+        self.assertEqual(residual.shape,tokens.shape)
+        adapter.clear_inference_expert_mask()
+
     def test_all_experts_share_one_softmax(self):
         a=ready_adapter(); x=torch.randn(5,8)
         _,w=a.routing_outputs(x); torch.testing.assert_close(w.sum(-1),torch.ones(5))
@@ -412,6 +423,12 @@ class UnifiedDynamicMoETests(unittest.TestCase):
         first_parameter.requires_grad_(True)
         expected={name:parameter.requires_grad for name,parameter in adapter.named_parameters()}
         model=make_bimc(adapter)
+        model.training=True
+        model.clip_model.training=True
+        adapter.train()
+        expected_modes={
+            name:module.training for name,module in model.named_modules()
+        }
         runner=Runner.__new__(Runner)
         runner.model=runner.model_without_dp=model
         runner.device=torch.device("cpu")
@@ -431,6 +448,10 @@ class UnifiedDynamicMoETests(unittest.TestCase):
             expected,
         )
         self.assertEqual(adapter.export_topology()["version"],5)
+        self.assertEqual(
+            {name:module.training for name,module in model.named_modules()},
+            expected_modes,
+        )
 
     def test_transaction_rollback_removes_new_prototype_and_restores_manifest(self):
         adapter=ready_adapter()

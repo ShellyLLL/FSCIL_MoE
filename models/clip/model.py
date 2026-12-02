@@ -900,8 +900,11 @@ class VisualMoEAdapter(nn.Module):
 
         logits, weights = self.routing_outputs(route_features)
         disabled = self._inference_disabled_expert_ids
-        if disabled and self.training:
-            raise RuntimeError("Inference expert masks must be cleared before training.")
+        if disabled and torch.is_grad_enabled():
+            raise RuntimeError(
+                "Inference expert masks cannot be used in gradient-enabled forwards; "
+                "clear the mask before optimization or feature-preservation training."
+            )
         residual = torch.zeros_like(x)
         norms, output_energies = [], []
         for column, expert_id in enumerate(range(self.num_experts)):
