@@ -231,7 +231,7 @@ class BiMC(nn.Module):
         removing all views having query ``i``'s source id.  This prevents a
         query from winning merely because its own augmented view is in support.
         """
-        features, reference_features, labels, source_ids = [], [], [], []
+        features, labels, source_ids = [], [], []
         next_id = 0
         was_training = self.training
         self.eval()
@@ -243,11 +243,8 @@ class BiMC(nn.Module):
                 if sid.numel() != y.numel():
                     raise ValueError("support source ids must align with labels.")
                 next_id += y.numel()
-                adapted, reference = self.clip_model.encode_image(
-                    images, return_reference=True
-                )
+                adapted = self.clip_model.encode_image(images)
                 features.append(F.normalize(adapted, dim=-1).detach().cpu())
-                reference_features.append(F.normalize(reference, dim=-1).detach().cpu())
                 labels.append(y.detach().cpu())
                 source_ids.append(sid.detach().cpu())
         finally:
@@ -256,15 +253,6 @@ class BiMC(nn.Module):
         adapted_cache = build_loo_cache_from_embeddings(
             torch.cat(features), labels, source_ids, class_index
         )
-        reference_cache = build_loo_cache_from_embeddings(
-            torch.cat(reference_features), labels, source_ids, class_index
-        )
-        if not torch.equal(adapted_cache["classes"], reference_cache["classes"]) or not torch.equal(
-            adapted_cache["source_ids"], reference_cache["source_ids"]
-        ):
-            raise RuntimeError("Adapted/reference LOO support caches lost sample alignment.")
-        adapted_cache["reference_features"] = torch.cat(reference_features)
-        adapted_cache["loo_reference_prototypes"] = reference_cache["loo_visual_prototypes"]
         return adapted_cache
 
     @staticmethod

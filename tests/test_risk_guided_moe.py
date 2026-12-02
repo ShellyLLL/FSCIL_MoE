@@ -167,6 +167,32 @@ class UnifiedDynamicMoETests(unittest.TestCase):
         self.assertEqual(restored.experts[-1].c_proj.weight.dtype,torch.float16)
         self.assertEqual(restored.router.columns[-1].bias.dtype,torch.float16)
 
+    def test_incremental_loo_bank_does_not_run_unused_reference_encoder(self):
+        class AdaptedOnlyClip(nn.Module):
+            def encode_image(self,images,return_reference=False):
+                if return_reference:
+                    raise AssertionError("Incremental LOO bank must not compute unused reference features.")
+                return F.normalize(images.float(),dim=-1)
+
+        model=BiMC.__new__(BiMC)
+        nn.Module.__init__(model)
+        model.device=torch.device("cpu")
+        model.clip_model=AdaptedOnlyClip()
+        model.eval()
+        batch={
+            "image":torch.tensor([
+                [1.,0.,0.],[.8,.6,0.],[0.,1.,0.],[0.,.8,.6],
+            ]),
+            "label":torch.tensor([0,0,1,1]),
+            "source_ids":torch.tensor([10,11,20,21]),
+        }
+        cache=model.build_leave_one_out_prototypes([batch],class_index=[0,1])
+        self.assertEqual(cache["classes"].tolist(),[0,1])
+        self.assertEqual(cache["source_ids"].tolist(),[10,11,20,21])
+        self.assertEqual(cache["loo_visual_prototypes"].shape,(4,2,3))
+        self.assertNotIn("reference_features",cache)
+        self.assertNotIn("loo_reference_prototypes",cache)
+
     def test_vit_reference_stream_is_opt_in_and_adapted_features_match(self):
         torch.manual_seed(29)
         vit=VisionTransformer(
