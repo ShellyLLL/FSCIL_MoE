@@ -553,7 +553,7 @@ class UnifiedDynamicMoETests(unittest.TestCase):
             target=runner.save_checkpoint(1,[])
             payload=torch.load(target,map_location="cpu")
             self.assertEqual(payload["schema_version"],43)
-            self.assertEqual(payload["expansion_policy"]["version"],24)
+            self.assertEqual(payload["expansion_policy"]["version"],25)
             self.assertEqual(payload["base_semantic_validation_split"],runner.base_semantic_validation_split)
             restored=make_bimc(VisualMoEAdapter(8,num_experts=2,reduction=2,descriptor_dim=4))
             restored.rebuild_moe_topology(payload["moe_topology"])
