@@ -189,28 +189,23 @@ class BiMC(nn.Module):
                 fallback_source_id += labels.numel()
                 if source_ids.numel() != labels.numel():
                     raise ValueError("Support source ids must align with labels.")
-                _, _, aux_list = self.clip_model.encode_image(
-                    images, return_moe_aux=True, return_reference=True
+                _, aux_list = self.clip_model.encode_image(
+                    images, return_moe_aux=True
                 )
                 if len(aux_list) != len(moe_blocks):
                     raise RuntimeError("MoE auxiliary outputs do not match inserted blocks.")
                 for block_idx, aux in zip(moe_blocks, aux_list):
                     cls_in = aux.get("cls_in")
                     expert_in = aux.get("expert_in")
-                    reference_cls_in = aux.get("reference_cls_in")
                     if cls_in is None or cls_in.ndim != 2:
                         raise RuntimeError(f"Block {block_idx} has invalid adapted layer-input CLS features.")
                     if expert_in is None or expert_in.shape != cls_in.shape:
                         raise RuntimeError(f"Block {block_idx} has invalid adapted expert-input CLS features.")
-                    if reference_cls_in is None or reference_cls_in.shape != cls_in.shape:
-                        raise RuntimeError(f"Block {block_idx} has invalid frozen-reference diagnostic CLS features.")
                     item = block_features.setdefault(block_idx, {
-                        "cls_in": [], "expert_in": [], "reference_cls_in": [],
-                        "labels": [], "source_ids": []
+                        "cls_in": [], "expert_in": [], "labels": [], "source_ids": []
                     })
                     item["cls_in"].append(cls_in.detach().cpu())
                     item["expert_in"].append(expert_in.detach().cpu())
-                    item["reference_cls_in"].append(reference_cls_in.detach().cpu())
                     item["labels"].append(labels.detach().cpu())
                     item["source_ids"].append(source_ids.detach().cpu())
         finally:
@@ -218,7 +213,6 @@ class BiMC(nn.Module):
         for item in block_features.values():
             item["cls_in"] = torch.cat(item["cls_in"])
             item["expert_in"] = torch.cat(item["expert_in"])
-            item["reference_cls_in"] = torch.cat(item["reference_cls_in"])
             item["labels"] = torch.cat(item["labels"])
             item["source_ids"] = torch.cat(item["source_ids"])
         return block_features

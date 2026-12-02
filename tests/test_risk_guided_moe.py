@@ -167,6 +167,42 @@ class UnifiedDynamicMoETests(unittest.TestCase):
         self.assertEqual(restored.experts[-1].c_proj.weight.dtype,torch.float16)
         self.assertEqual(restored.router.columns[-1].bias.dtype,torch.float16)
 
+    def test_blockwise_expansion_features_do_not_request_reference_stream(self):
+        class AdaptedOnlyClip(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.visual=nn.Module()
+                self.visual.transformer=nn.Module()
+                block=nn.Module()
+                block.moe_adapter=ready_adapter()
+                self.visual.transformer.resblocks=nn.ModuleList([block])
+            def encode_image(self,images,return_moe_aux=False,return_reference=False):
+                if return_reference:
+                    raise AssertionError("Expansion planning must not compute frozen-reference CLS diagnostics.")
+                aux={
+                    "cls_in":images.float(),
+                    "expert_in":images.float(),
+                    "reference_cls_in":None,
+                    "route_weights":torch.ones(images.size(0),2)/2,
+                    "logits":torch.zeros(images.size(0),2),
+                }
+                return F.normalize(images.float(),dim=-1),[aux]
+
+        model=BiMC.__new__(BiMC)
+        nn.Module.__init__(model)
+        model.device=torch.device("cpu")
+        model.clip_model=AdaptedOnlyClip()
+        model.eval()
+        batch={
+            "image":torch.randn(4,8),
+            "label":torch.tensor([0,0,1,1]),
+            "source_ids":torch.tensor([10,11,20,21]),
+        }
+        features=model.collect_blockwise_cls_features([batch])
+        self.assertEqual(features[0]["cls_in"].shape,(4,8))
+        self.assertEqual(features[0]["expert_in"].shape,(4,8))
+        self.assertNotIn("reference_cls_in",features[0])
+
     def test_incremental_loo_bank_does_not_run_unused_reference_encoder(self):
         class AdaptedOnlyClip(nn.Module):
             def encode_image(self,images,return_reference=False):
