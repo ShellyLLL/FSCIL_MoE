@@ -2155,6 +2155,7 @@ class Runner:
             snapshots.append((
                 int(block_idx), adapter.export_topology(),
                 {key: value.detach().clone() for key, value in adapter.state_dict().items()},
+                {name: bool(parameter.requires_grad) for name, parameter in adapter.named_parameters()},
             ))
         try:
             semantic_proto = self._build_session_semantic_prototype(current_class_name, class_index)
@@ -2205,11 +2206,18 @@ class Runner:
             return result
         except Exception:
             # Restore every layer, not just the layer where the exception arose.
-            for block_idx, topology, state in snapshots:
+            for block_idx, topology, state, requires_grad_state in snapshots:
                 adapter = self._adapter_by_block(block_idx)
                 adapter.rebuild_topology(topology)
                 adapter.load_state_dict(state, strict=True)
-                adapter.freeze_all()
+                current_parameters = dict(adapter.named_parameters())
+                if set(current_parameters) != set(requires_grad_state):
+                    raise RuntimeError(
+                        f"Incremental transaction rollback parameter topology mismatch in visual block {block_idx}."
+                    )
+                for name, parameter in current_parameters.items():
+                    parameter.requires_grad_(requires_grad_state[name])
+                    parameter.grad = None
             self._restore_rng_state(rng_snapshot)
             for module in self.model.modules():
                 module.training = training_modes.get(id(module), False)

@@ -351,6 +351,33 @@ class UnifiedDynamicMoETests(unittest.TestCase):
             self.assertEqual(len(resumed_payload["task_states"]),2)
             self.assertEqual(len(resumed_payload["session_diagnostics"]),2)
 
+    def test_incremental_wrapper_rollback_restores_parameter_trainability(self):
+        adapter=ready_adapter()
+        adapter.freeze_all()
+        first_name, first_parameter=next(iter(adapter.named_parameters()))
+        first_parameter.requires_grad_(True)
+        expected={name:parameter.requires_grad for name,parameter in adapter.named_parameters()}
+        model=make_bimc(adapter)
+        runner=Runner.__new__(Runner)
+        runner.model=runner.model_without_dp=model
+        runner.device=torch.device("cpu")
+        runner._build_session_semantic_prototype=lambda *args,**kwargs:None
+
+        def fail_after_topology_mutation(*args,**kwargs):
+            adapter.add_expert(session_id=1,anchor_expert_id=0,descriptor_residual_rank=2)
+            adapter.freeze_all()
+            raise RuntimeError("synthetic failure after expert expansion")
+
+        runner._train_incremental_task_impl=fail_after_topology_mutation
+        with self.assertRaisesRegex(RuntimeError,"synthetic failure"):
+            runner.train_incremental_task(1,[],[],[7],["novel"],[])
+        self.assertEqual(adapter.num_experts,2)
+        self.assertEqual(
+            {name:parameter.requires_grad for name,parameter in adapter.named_parameters()},
+            expected,
+        )
+        self.assertEqual(adapter.export_topology()["version"],5)
+
     def test_transaction_rollback_removes_new_prototype_and_restores_manifest(self):
         adapter=ready_adapter()
         adapter.set_expansion_threshold(0.625)
