@@ -1818,6 +1818,59 @@ class Runner:
         return anchors
 
     def _all_old_anchor_sets(self, old_states, block_idx):
+        # Shallow-to-deep expansion changes the input distribution seen by
+        # every later insertion block. Recompute historical layer anchors by
+        # replaying their cached frozen-prefix tokens through the *current*
+        # upstream adapters; stored per-session means are stale after an
+        # upstream expert has been optimized.
+        anchor_records = [state.get("final_feature_anchors") for state in old_states]
+        if anchor_records and all(
+            isinstance(item, dict) and item.get("prefix_tokens") is not None
+            and item.get("labels") is not None
+            for item in anchor_records
+        ):
+            prefixes = torch.cat([
+                torch.as_tensor(item["prefix_tokens"]) for item in anchor_records
+            ], dim=0)
+            labels = torch.cat([
+                torch.as_tensor(item["labels"], dtype=torch.long).reshape(-1)
+                for item in anchor_records
+            ], dim=0)
+            replayed = self.model_without_dp.collect_blockwise_cls_features_from_prefix(
+                prefixes, labels
+            )
+            if int(block_idx) not in replayed:
+                raise RuntimeError(
+                    f"Historical prefix replay did not produce current inputs for block {int(block_idx)}."
+                )
+            item = replayed[int(block_idx)]
+            route_values = item["cls_in"].float()
+            expert_values = item["expert_in"].float()
+            targets = item["labels"].long()
+            route_means, route_variances, expert_means, expert_variances = [], [], [], []
+            for class_id in torch.unique(targets, sorted=True):
+                mask = targets.eq(class_id)
+                if not bool(mask.any().item()):
+                    continue
+                route_group, expert_group = route_values[mask], expert_values[mask]
+                route_means.append(route_group.mean(0))
+                route_variances.append(route_group.var(0, unbiased=False).clamp_min(1e-6))
+                expert_means.append(expert_group.mean(0))
+                expert_variances.append(expert_group.var(0, unbiased=False).clamp_min(1e-6))
+            if not route_means:
+                raise RuntimeError(f"Historical prefix replay produced no class anchors for block {block_idx}.")
+            return {
+                "route_mean": torch.stack(route_means),
+                "route_var": torch.stack(route_variances),
+                "expert_mean": torch.stack(expert_means),
+                "expert_var": torch.stack(expert_variances),
+                "anchor_source": "replayed_current_upstream_adapters",
+                "anchor_sample_count": int(targets.numel()),
+            }
+
+        # Synthetic/legacy states without prefix caches retain the compact
+        # stored-statistics path. Production checkpoints are validated to
+        # contain prefix caches for every completed Session.
         route_means, route_variances, expert_means, expert_variances = [], [], [], []
         for state in old_states:
             bank = state.get("anchor_by_block", {}).get(int(block_idx))
@@ -1826,12 +1879,12 @@ class Runner:
             route_mean = bank.get("route_mean", bank.get("mean"))
             route_var = bank.get("route_var", bank.get("var"))
             if any(value is None for value in (route_mean, route_var)):
-                raise ValueError(f"Block {block_idx} old-class anchors must include reference route statistics.")
+                raise ValueError(f"Block {block_idx} old-class anchors must include route statistics.")
             route_means.append(torch.as_tensor(route_mean, device=self.device).float())
             route_variances.append(torch.as_tensor(route_var, device=self.device).float())
             expert_mean, expert_var = bank.get("expert_mean"), bank.get("expert_var")
             if expert_mean is None or expert_var is None:
-                raise ValueError(f"Block {block_idx} old-class anchors lack adapted expert-input statistics.")
+                raise ValueError(f"Block {block_idx} old-class anchors lack expert-input statistics.")
             expert_means.append(torch.as_tensor(expert_mean, device=self.device).float())
             expert_variances.append(torch.as_tensor(expert_var, device=self.device).float())
         if not route_means:
@@ -1844,6 +1897,7 @@ class Runner:
             "route_var": torch.cat(route_variances, dim=0),
             "expert_mean": torch.cat(expert_means, dim=0),
             "expert_var": torch.cat(expert_variances, dim=0),
+            "anchor_source": "stored_session_statistics",
         }
 
     def _all_old_anchors(self, old_states, block_idx):

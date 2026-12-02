@@ -218,6 +218,39 @@ class BiMC(nn.Module):
         return block_features
 
     @torch.no_grad()
+    def collect_blockwise_cls_features_from_prefix(self, prefix_tokens, labels):
+        """Replay historical frozen-prefix tokens through the current adapted encoder."""
+        prefix_tokens = torch.as_tensor(prefix_tokens, device=self.device)
+        labels = torch.as_tensor(labels, device=self.device, dtype=torch.long).reshape(-1)
+        if prefix_tokens.ndim != 3 or prefix_tokens.size(0) == 0 or labels.numel() != prefix_tokens.size(0):
+            raise ValueError("Historical prefix tokens and labels must be non-empty and aligned.")
+        was_training = self.training
+        self.eval()
+        try:
+            _, aux_list = self.clip_model.extract_img_feature_from_reference_prefix(
+                prefix_tokens, return_moe_aux=True
+            )
+        finally:
+            self.train(was_training)
+        block_ids = self.expandable_blocks()
+        if len(aux_list) != len(block_ids):
+            raise RuntimeError("Historical prefix replay did not return one auxiliary record per MoE block.")
+        result = {}
+        for block_idx, aux in zip(block_ids, aux_list):
+            cls_in = aux.get("cls_in")
+            expert_in = aux.get("expert_in")
+            if (cls_in is None or expert_in is None or cls_in.ndim != 2
+                    or expert_in.shape != cls_in.shape or cls_in.size(0) != labels.numel()
+                    or not torch.isfinite(cls_in).all() or not torch.isfinite(expert_in).all()):
+                raise RuntimeError(f"Historical prefix replay produced invalid adapted inputs at block {block_idx}.")
+            result[int(block_idx)] = {
+                "cls_in": cls_in.detach(),
+                "expert_in": expert_in.detach(),
+                "labels": labels.detach(),
+            }
+        return result
+
+    @torch.no_grad()
     def build_leave_one_out_prototypes(self, loader, class_index=None):
         """Collect a support cache with stable source ids and per-query LOO means.
 
