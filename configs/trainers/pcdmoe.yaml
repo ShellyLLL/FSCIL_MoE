@@ -92,7 +92,7 @@ TRAINER:
 
     CHECKPOINT:
       ENABLE: True
-      DIR: "checkpoints/pcmoe_relation_v3"
+      DIR: "checkpoints/pcmoe_relation_v4"
       RESUME: ""
       SAVE_EVERY_SESSION: True
 

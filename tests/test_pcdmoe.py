@@ -156,7 +156,7 @@ class PCDMoETests(unittest.TestCase):
 
 
 class AdmissionTests(unittest.TestCase):
-    def run_gate(self, required_bias_reduction):
+    def run_gate(self, required_bias_reduction, support_gain=None):
         from engine.engine import Runner
 
         adapter = VisualMoEAdapter(8, num_experts=2, reduction=2, descriptor_dim=2)
@@ -178,7 +178,9 @@ class AdmissionTests(unittest.TestCase):
             _base_reference_feature_diagnostics=base_check,
             _historical_feature_anchor_diagnostics=lambda _: {"available": True, "within_target": True},
         )
-        result = Runner._admit_incremental_expert(runner, 0, adapter, [{}])
+        options = {} if support_gain is None else {"support_margin": lambda: 1.0 + support_gain,
+                                                   "previous_margin": 1.0}
+        result = Runner._admit_incremental_expert(runner, 0, adapter, [{}], **options)
         for name, value in old.items():
             self.assertTrue(torch.equal(adapter.router.state_dict()[name], value))
         return result, adapter.num_experts
@@ -193,6 +195,16 @@ class AdmissionTests(unittest.TestCase):
         result, number = self.run_gate(required_bias_reduction=10.0)
         self.assertFalse(result["accepted"])
         self.assertEqual(number, 2)
+
+    def test_candidate_needs_a_novel_margin_gain_after_router_backoff(self):
+        result, number = self.run_gate(required_bias_reduction=0.6, support_gain=0.0)
+        self.assertFalse(result["accepted"])
+        self.assertEqual(number, 2)
+        self.assertEqual(result["trials"][-1]["support_margin_gain"], 0.0)
+        result, number = self.run_gate(required_bias_reduction=0.6, support_gain=0.2)
+        self.assertTrue(result["accepted"])
+        self.assertEqual(number, 3)
+        self.assertAlmostEqual(result["trials"][-1]["support_margin_gain"], 0.2)
 
 
 class BaseBankTests(unittest.TestCase):
@@ -221,6 +233,35 @@ class FullSupportProtocolTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             build_support_cache_from_embeddings(features[:2], torch.tensor([7, 9]),
                                                  torch.tensor([10, 10]))
+
+    def test_relation_training_rebuilds_the_whole_graph_without_each_query_source(self):
+        from engine.engine import Runner
+        from models.bimc import build_support_cache_from_embeddings
+        from models.pcdmoe import metric_unit
+
+        features = torch.tensor([[1., 0.], [1., 0.], [0., 1.], [-1., 0.]])
+        labels, sources = torch.tensor([7, 7, 7, 9]), torch.tensor([10, 10, 11, 12])
+        cache = build_support_cache_from_embeddings(features, labels, sources, [9, 7])
+        torch.testing.assert_close(cache["leave_one_out"], features[[2, 2, 0, 3]])
+        runner = Runner.__new__(Runner)
+        runner.device = torch.device("cpu")
+        runner.model_without_dp = SimpleNamespace(build_support_prototypes=lambda *_: cache,
+                                                   extract_img_feature_train=lambda images: (images, None))
+        metric = {"matrix": torch.diag(torch.tensor([2., 1.])), "center": torch.zeros(2)}
+        weight = torch.tensor([[0., 0.3], [-0.3, 0.]])
+        graph = semantic_relation_graph(torch.tensor([[1., 0.5], [.2, 1.], [1., .7]]))
+        bank = runner._build_incremental_bank([], [9, 7], [
+            {"image_proto": torch.tensor([[1., 0.]]), "class_ids": torch.tensor([3]),
+             "base_metric": metric, "visual_relation_weight": weight}], relation_graph=graph)
+        rows = torch.tensor([0, 2, 3])
+        logits, targets = runner._global_incremental_logits(features[rows], labels[rows], sources[rows], bank, 10.)
+        expected = []
+        for row, target in zip(rows, targets):
+            raw = bank["relation_support"][0].clone()
+            raw[target] = cache["leave_one_out"][row]
+            prototypes = metric_unit(transfer_visual_prototypes(raw, graph, weight, metric), metric)
+            expected.append(10 * (metric_unit(features[row], metric) @ prototypes.T))
+        torch.testing.assert_close(logits, torch.stack(expected))
 
     def test_one_shot_training_uses_full_visual_prototype_without_semantics(self):
         from engine.engine import Runner
@@ -349,7 +390,7 @@ class RDCalibrationTests(unittest.TestCase):
                 self.assertEqual(policy["session_statistic"], "max_class_min_historical_rd_median_z")
                 self.assertEqual(policy["expert_initialization"], "base_fomaml_layer_template")
                 self.assertEqual(policy["rd_validation"], "source_exclusive_base_support_class_medians")
-                self.assertEqual(policy["semantic_relation_transfer"]["version"], 3)
+                self.assertEqual(policy["semantic_relation_transfer"]["version"], 4)
                 report = runner._base_pcdmoe_thresholds(None, None, None)
                 self.assertEqual(report["thresholds"], {8: 1.75})
                 self.assertEqual(report["fold_calibration"], "disabled")

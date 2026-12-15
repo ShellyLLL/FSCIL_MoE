@@ -340,7 +340,7 @@ def transfer_visual_prototypes(visual, graph, weight, metric=None):
     nodes = F.normalize(visual.float(), dim=-1)
     # The common component dominates a dense cosine graph of fine-grained
     # classes. Propagate only between-class variation through the graph.
-    message = graph @ (nodes - nodes.mean(dim=0, keepdim=True))
+    message = graph @ (nodes - nodes.mean(dim=-2, keepdim=True))
     delta = F.normalize(message, dim=-1, eps=1e-6) @ weight
     # At W=0 the map is the identity. Limit the displacement of every unit
     # prototype, including unseen classes, to 0.1 (at most 5.74 degrees).
@@ -374,6 +374,60 @@ def fit_visual_relation_weight(features, labels, visual, text, *, epochs, lr, ba
     if not torch.isfinite(weight).all():
         raise FloatingPointError("Non-finite visual relation weights.")
     return weight.detach().cpu()
+
+
+def fit_few_shot_visual_classifier(features, labels, visual, text, metric, support_centers, query, *,
+                                   way, epochs, lr, batch_size, scale, initial_weight=None):
+    """Fit the shared cosine metric and graph on full and five-shot Base banks.
+
+    ``visual`` contains means from the Base fitting partition. ``support_centers``
+    contains the disjoint Support means in the same class order. The real
+    held-out Base Query images score against both old and few-shot centers.
+    """
+    query_features, query_labels = query
+    if not 0 < way < len(visual):
+        raise ValueError("Few-shot classifier fitting needs both full and few-shot classes.")
+    graph = semantic_relation_graph(text.to(visual))
+    whitening = metric["matrix"].to(visual)
+    # In the whitened space, use Base between-class directions. An orthogonal
+    # basis change alone leaves v3 cosine scores unchanged.
+    projected = (visual - visual.mean(0)) @ whitening
+    _, basis = torch.linalg.eigh(projected.T @ projected)
+    projection = whitening @ basis
+    log_gain = nn.Parameter(visual.new_zeros(visual.size(1)))
+    weight = nn.Parameter(visual.new_zeros((visual.size(1), visual.size(1))) if initial_weight is None
+                          else initial_weight.detach().to(visual).clone())
+    optimizer = torch.optim.AdamW([{"params": [weight]}, {"params": [log_gain], "lr": 5 * lr}],
+                                  lr=lr, weight_decay=0.0)
+    max_sessions = max(1, len(visual) // (2 * way))
+    for epoch in range(epochs):
+        for step, rows in enumerate(torch.randperm(len(labels), device=labels.device).split(batch_size)):
+            # Later Sessions must distinguish several cohorts of five-shot
+            # classes as well as the full-data classes.
+            few_count = way * (1 + (epoch + step) % max_sessions)
+            few_ids = torch.randperm(len(visual), device=visual.device)[:few_count]
+            few_query = torch.isin(query_labels, few_ids)
+            episode_bank = visual.index_copy(0, few_ids, support_centers[few_ids])
+            # Keep the transform near the calibrated v3 whitening geometry.
+            gains = (0.25 * log_gain.tanh()).exp()
+            fitted_metric = {**metric, "matrix": projection * gains}
+            banks = torch.stack((visual, episode_bank))
+            centers = metric_unit(transfer_visual_prototypes(banks, graph, weight, fitted_metric), fitted_metric)
+            full_logits = scale * (metric_unit(features[rows], fitted_metric) @ centers[0].T)
+            episode_logits = scale * (metric_unit(query_features, fitted_metric) @ centers[1].T)
+            query_ce = F.cross_entropy(episode_logits, query_labels, reduction="none")
+            full_loss = F.cross_entropy(full_logits, labels[rows])
+            episode_loss = (query_ce[few_query].mean() + query_ce[~few_query].mean()) / 2
+            loss = (full_loss + episode_loss) / 2
+            if not torch.isfinite(loss):
+                raise FloatingPointError("Non-finite full and few-shot visual classifier objective.")
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            optimizer.step()
+    matrix = (projection * (0.25 * log_gain.detach().tanh()).exp()).detach()
+    if not torch.isfinite(matrix).all() or not torch.isfinite(weight).all():
+        raise FloatingPointError("Non-finite learned shared visual classifier.")
+    return weight.detach().cpu(), {**metric, "matrix": matrix}
 
 
 @torch.no_grad()

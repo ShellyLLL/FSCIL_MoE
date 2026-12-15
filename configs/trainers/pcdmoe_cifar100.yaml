@@ -21,7 +21,7 @@ SEED: 1
 TRAINER:
   BiMC:
     CHECKPOINT:
-      DIR: checkpoints/pcmoe_cifar100_relation_v3
+      DIR: checkpoints/pcmoe_cifar100_relation_v4
       ENABLE: true
       RESUME: ''
       SAVE_EVERY_SESSION: true
