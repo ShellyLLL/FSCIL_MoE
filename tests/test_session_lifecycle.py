@@ -113,6 +113,31 @@ class CheckpointSourceIdentityTests(unittest.TestCase):
 
 
 class SessionLifecycleTests(unittest.TestCase):
+    def test_relation_diagnostics_share_features_and_never_select_using_test_accuracy(self):
+        from utils.evaluator import AccuracyEvaluator
+
+        runner = Runner.__new__(Runner)
+        runner.device = "cpu"
+        runner.evaluator = AccuracyEvaluator([[7, 3]])
+        images = torch.eye(2)
+        batch = {"image": images, "label": torch.tensor([7, 3])}
+        runner.data_manager = SimpleNamespace(get_dataloader=lambda *args, **kwargs: [batch])
+        encoded = []
+
+        def encode(values):
+            encoded.append(values)
+            return values
+
+        runner.model_without_dp = SimpleNamespace(extract_img_feature=encode)
+        result = runner.inference_task_bilevel(0, {
+            "class_ids": torch.tensor([7, 3]), "image_proto": images.flip(0),
+            "diagnostic_raw_centers": images, "relation_geometry": {},
+        })
+        self.assertEqual(len(encoded), 1)
+        self.assertEqual(result["relation_diagnostics"]["raw_acc"], 100.)
+        self.assertEqual(result["relation_diagnostics"]["delta_pp"], -100.)
+        self.assertEqual(result["mean_acc"], 0.)
+
     def test_base_training_fits_relation_weight_with_frozen_moe(self):
         settings = SimpleNamespace(SEMANTIC_RELATION_TRANSFER=True, BASE_SEMANTIC_CE_WEIGHT=.5,
                                    BASE_VISUAL_GEOMETRY_WEIGHT=1.0, RELATION_EPOCHS=2,
@@ -275,8 +300,9 @@ class SessionLifecycleTests(unittest.TestCase):
             merged = runner._semantic_relation_classifier(historical_states + [state])
             all_ids = torch.cat([item["class_ids"] for item in historical_states] + [state["class_ids"]])
             torch.testing.assert_close(merged["class_ids"], all_ids.sort().values)
-            torch.testing.assert_close(merged["image_proto"],
-                                       torch.cat([item["image_proto"] for item in historical_states] + [expected]).relu())
+            raw = torch.cat([item["image_proto"] for item in historical_states] + [expected])
+            torch.testing.assert_close(merged["diagnostic_raw_centers"], raw)
+            self.assertLessEqual(float((merged["image_proto"] - raw).norm(dim=1).max()), .10001)
             self.assertNotIn("text_features", merged)
 
         # A REUSE-only Session must preserve the original five-shot prototype

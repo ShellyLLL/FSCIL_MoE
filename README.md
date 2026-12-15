@@ -14,7 +14,7 @@ Each Session processes B8 through B11 in order. At each block, take the minimum 
 
 The nearest historical expert supplies the migration structure and RD anchor. FOMAML supplies the layer-specific expert initialization. The runner first trains the new RD with reconstruction loss, then updates the new expert and router column with the Session classification, historical anchor classification, feature and routing preservation, and configured regularizers. Existing parameters stay frozen. Reused blocks receive zero updates.
 
-The PC-MoE profiles use `RD_CALIBRATION_FOLDS: 0`. Within the Base training pool, RD fitting, error standardization and threshold validation use disjoint source IDs. Each block keeps the maximum of the per-source minimum standardized errors on its threshold split. This conservative rule can yield few expansions. Compare `session_score` with `threshold` in the expansion log. The sample maximum `max_best_z` is diagnostic only. FOMAML continues to use separate Base Support and Query images.
+The PC-MoE profiles use `RD_CALIBRATION_FOLDS: 0`. Within the Base training pool, RD fitting, error standardization and threshold validation use disjoint source IDs. Each block computes one median per held-out Base class from its per-source minimum RD scores. For a Session with $K$ new classes, the fixed threshold is the empirical quantile $q^{1/K}$ of those medians, where $q$ is `RD_QUANTILE`. This approximates the quantile of the maximum under independent classes. CUB uses three threshold images per Base class and five Support images per novel class, so the actual trigger rate can vary. Compare `session_score` with `threshold` in the expansion log. The sample maximum `max_best_z` is diagnostic only. FOMAML uses separate Base Support and Query images.
 
 After RD fitting, the runner initializes only the new router column towards the configured activation target on triggering classes. The adjustment cannot increase its logit on any replayed historical anchor at initialization. It is skipped when the triggering mean does not clear the historical boundary or the target is already met. During optimization the target remains soft. See `[Activation]` and `[Route-Separation]` for the resulting weights.
 
@@ -24,17 +24,17 @@ After Base MoE training, the runner forms Base visual centers from Base training
 
 After all decisions and updates in an incremental Session, the runner freezes the final encoder and extracts the complete Support set again. Every new class gets a raw visual center, including in Sessions where all blocks reuse experts. With two-view pooling, a canonical image and its horizontal flip still count as one source.
 
-Given the raw visual centers $P$ and normalized class-name text embeddings $T$ for the same seen classes, graph transfer computes
+Let $P$ be the unit visual centers, $\bar P$ their row mean and $T$ the normalized class-name text embeddings of the same seen classes. Version 2 uses a signed residual graph convolution. Centering removes the common visual component before propagation. The shared $W_v$ starts at zero, so the initial classifier uses the original centers.
 
 $$
-A = TT^\top, \qquad
-\widetilde A = A + I, \qquad
-U = \operatorname{ReLU}(D^{-1/2}\widetilde A D^{-1/2}PW_v).
+\widetilde A = TT^\top + I, \quad G=D^{-1/2}\widetilde A D^{-1/2}, \quad
+\Delta = \operatorname{normalize}_{\rm row}(G(P-\bar P)) W_v, \quad
+U_i=P_i+\frac{\Delta_i}{\max(1,10\lVert\Delta_i\rVert_2)}.
 $$
 
 $D$ contains the row sums of $\widetilde A$. A signed cosine row with degree at or below 0.000001 uses its absolute edge weights for the degree. The graph is rebuilt from raw visual centers after each Session. Queries and graph-calibrated centers share the same normalized visual space. Prediction uses the cosine similarity between the image embedding and every seen class row in $U$.
 
-Historical rows of $P$ stay fixed at creation. Rows of $U$ can change as new classes join the graph. The graph and Base semantic classification use CLIP class-name prompts. Description embeddings can group classes for the Base routing loss. Inference uses only visual scores.
+The correction has norm at most 0.1, bounding the rotation of each raw prototype by 5.74 degrees. Historical rows of $P$ stay fixed at creation. Rows of $U$ can change as new classes join the graph. The graph and Base semantic classification use CLIP class-name prompts. Description embeddings can group classes for the Base routing loss. Inference uses only visual scores.
 
 ## Run PC-MoE
 
@@ -48,12 +48,13 @@ python main.py --data_cfg configs/datasets/miniimagenet.yaml --train_cfg configs
 
 Use `--resume` with a checkpoint from the same relation-transfer profile. Archived CUB200 BiMC experiments use `configs/trainers/pcdmoe_cub200_bimc.yaml` and their own checkpoint policy.
 
-An otherwise matching three-fold PC-MoE **Session 0** checkpoint can be reused. The runner rescans the original Base reference sources with frozen RDs to restore the holdout thresholds. Start from Session 0 because later checkpoints already contain decisions made with the previous thresholds. Use a separate output directory to keep the old incremental results.
+To upgrade a matching version 1 **Session 0** checkpoint, use the command below. It reuses the frozen encoder, RDs and FOMAML templates, recalculates thresholds, fits the residual graph on Base training data and evaluates Session 0 again. Later version 1 checkpoints already contain earlier expansion decisions. Use a separate output directory to preserve the original run. The CUB profile defaults to `checkpoints/pcmoe_cub200_relation_v2`.
 
 ```sh
-python main.py --data_cfg configs/datasets/cub200.yaml --train_cfg configs/trainers/pcdmoe_cub200_5shot.yaml --resume checkpoints/pcmoe_cub200_relation/session_00.pth TRAINER.BiMC.CHECKPOINT.DIR checkpoints/pcmoe_cub200_rd_holdout
+python main.py --data_cfg configs/datasets/cub200.yaml --train_cfg configs/trainers/pcdmoe_cub200_5shot.yaml --resume checkpoints/pcmoe_cub200_relation/session_00.pth --end_session 1
+python main.py --data_cfg configs/datasets/cub200.yaml --train_cfg configs/trainers/pcdmoe_cub200_5shot.yaml --resume checkpoints/pcmoe_cub200_relation_v2/session_01.pth
 ```
 
 The `[Timing]` log breaks down each Session, including evaluation and checkpoint writing. The two Base streams share B0–B7. Incremental adaptation caches just the deterministic Support prefix for repeated prototype construction. It reruns B8–B11 with current experts at each step and re-encodes the full Support after freezing. Reuse decisions share a single RD scan until a block changes.
 
-The CUB200 profile reports Current, AA, and PD against the configured reference values. Current is the Session accuracy, AA averages completed Session accuracies, and PD is the difference between Session 0 and Current.
+With checkpointing enabled, each invocation writes a timestamped `train_*.log` in the checkpoint directory. `[Relation-Eval]` compares raw and graph accuracy on identical image features and records the mean cosine between distinct centers. Only graph scores determine predictions. Test labels serve exclusively for reporting. The CUB200 5-shot profile compares Current with the supplied Session baselines, final AA with 80.12909% and final PD with 11.54 points. `[Task-Delta]` reports each task's difference from its reference in percentage points.

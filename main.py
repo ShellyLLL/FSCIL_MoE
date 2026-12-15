@@ -1,6 +1,29 @@
+import argparse
+from contextlib import redirect_stdout
+from datetime import datetime
+from pathlib import Path
+import sys
+import traceback
+
 from yacs.config import CfgNode as CN
 from utils.util import set_gpu, set_seed
-import argparse
+
+
+class TrainingLog:
+    """Mirror training output to the terminal and a line-buffered log."""
+
+    def __init__(self, terminal, log):
+        self.terminal = terminal
+        self.log = log
+
+    def write(self, message):
+        self.log.write(message)
+        return self.terminal.write(message)
+
+    def flush(self):
+        self.log.flush()
+        self.terminal.flush()
+
 
 def print_args(cfg):
     print("************")
@@ -132,6 +155,8 @@ def extend_cfg(cfg):
     cfg.TRAINER.BiMC.PERFORMANCE_ACCEPTANCE = CN()
     cfg.TRAINER.BiMC.PERFORMANCE_ACCEPTANCE.ENABLE = False
     cfg.TRAINER.BiMC.PERFORMANCE_ACCEPTANCE.CHECK_FINAL_PD = True
+    cfg.TRAINER.BiMC.PERFORMANCE_ACCEPTANCE.ALLOW_EQUAL = False
+    cfg.TRAINER.BiMC.PERFORMANCE_ACCEPTANCE.TASK_BASELINE = []
     cfg.TRAINER.BiMC.PERFORMANCE_ACCEPTANCE.SESSION_BASELINE = [
         86.35, 84.09, 82.97, 80.47, 79.49, 78.34, 77.79, 77.99, 76.76, 76.77, 76.86]
     cfg.TRAINER.BiMC.PERFORMANCE_ACCEPTANCE.MAX_FINAL_PD = 8.0
@@ -196,6 +221,25 @@ def main():
     if args.end_session >= 0:
         overrides += ['TRAINER.BiMC.END_SESSION', str(args.end_session)]
     cfg = setup_cfg(args.data_cfg, args.train_cfg, overrides)
+    if not cfg.TRAINER.BiMC.CHECKPOINT.ENABLE:
+        run_training(cfg)
+        return
+    directory = Path(cfg.TRAINER.BiMC.CHECKPOINT.DIR)
+    directory.mkdir(parents=True, exist_ok=True)
+    log_path = directory / datetime.now().strftime("train_%Y%m%d_%H%M%S_%f.log")
+    with log_path.open("x", encoding="utf-8", buffering=1) as log, redirect_stdout(TrainingLog(sys.stdout, log)):
+        print(f"=> Log: {log_path.resolve()}")
+        print(f"=> Data: {Path(args.data_cfg).resolve()} Trainer: {Path(args.train_cfg).resolve()}")
+        print(f"=> DATASET.ROOT: {Path(cfg.DATASET.ROOT).resolve()}")
+        print_args(cfg)
+        try:
+            run_training(cfg)
+        except Exception:
+            traceback.print_exc(file=log)
+            raise
+
+
+def run_training(cfg):
     set_seed(cfg.SEED)
     set_gpu(cfg.DEVICE.GPU_ID)
     

@@ -70,6 +70,7 @@ class Runner:
         self.evaluator = AccuracyEvaluator(self.data_manager.class_index_in_task)
         self._resume_completed_session = -1
         self._resume_state_dict_list = []
+        self._base_for_refit = None
         self.base_semantic_validation_split = None
         self._resume_base_semantic_validation_split = None
         self._load_resume_checkpoint_if_requested()
@@ -435,8 +436,11 @@ class Runner:
             policy["base_lifecycle"] = "base_moe_then_rd_holdout_then_relation_fit_then_meta"
             policy["prototype_calibration"] = "semantic_graph_over_seen_visual_centers"
             policy["semantic_alpha_selection"] = "none"
+            if option.ROBUST_RD:
+                policy["rd_validation"] = "source_exclusive_base_class_medians"
+                policy["threshold_calibration"] = "base_class_median_quantile_adjusted_for_way"
             policy["semantic_relation_transfer"] = {
-                "version": 1,
+                "version": 2,
                 "base_semantic_ce_weight": option.BASE_SEMANTIC_CE_WEIGHT,
                 "base_visual_geometry_weight": option.BASE_VISUAL_GEOMETRY_WEIGHT,
                 "epochs": option.RELATION_EPOCHS,
@@ -810,22 +814,29 @@ class Runner:
             if checkpoint_policy == configured_policy and changes:
                 print(f"=> [Resume-Loss-Override] Session={completed_session + 1} "
                       + ", ".join(changes), flush=True)
-        # Session 0 has made no expansion decisions yet. An otherwise identical
-        # fold-calibrated Base can recover its original thresholds from the
-        # same held-out images while retaining the trained RDs and templates.
-        restore_base_thresholds = False
-        if (completed_session == 0 and self._uses_semantic_relation_transfer()
-                and configured_policy["rd_validation"] == "source_exclusive_base_reference_max"
-                and isinstance(checkpoint_policy, dict)
-                and checkpoint_policy.get("threshold_calibration") == "class_heldout_quantile_under_false_trigger_budget"):
+        # Version 1 learned a replacement matrix. Only a completed Base can
+        # be refitted before any expansion or cross-session evaluation.
+        refit_base = False
+        saved_relation = checkpoint_policy.get("semantic_relation_transfer") if isinstance(checkpoint_policy, dict) else None
+        if (self._uses_semantic_relation_transfer() and isinstance(saved_relation, dict)
+                and saved_relation.get("version") == 1):
+            if completed_session != 0:
+                raise ValueError("Use the original session_00.pth to refit the visual relation transform.")
             legacy = copy.deepcopy(configured_policy)
-            legacy.pop("router_initialization", None)
-            legacy["base_lifecycle"] = "visual_mean_then_relation_fit_then_rd_then_meta"
-            legacy["rd_validation"] = "class_heldout_fresh_rd_initialization_false_trigger_budget"
-            legacy["threshold_calibration"] = "class_heldout_quantile_under_false_trigger_budget"
-            legacy["pcdmoe"]["RD_CALIBRATION_FOLDS"] = 3
-            restore_base_thresholds = checkpoint_policy == legacy
-        if checkpoint_policy != configured_policy and not restore_base_thresholds:
+            legacy["semantic_relation_transfer"]["version"] = 1
+            if legacy.get("pcdmoe", {}).get("ROBUST_RD"):
+                legacy["rd_validation"] = "source_exclusive_base_reference_max"
+                legacy["threshold_calibration"] = "base_source_exclusive_reference_holdout_max_of_per_sample_min_rd_z_per_layer"
+                if checkpoint_policy.get("threshold_calibration") == "class_heldout_quantile_under_false_trigger_budget":
+                    legacy.pop("router_initialization", None)
+                    legacy["base_lifecycle"] = "visual_mean_then_relation_fit_then_rd_then_meta"
+                    legacy["rd_validation"] = "class_heldout_fresh_rd_initialization_false_trigger_budget"
+                    legacy["threshold_calibration"] = "class_heldout_quantile_under_false_trigger_budget"
+                    legacy["pcdmoe"]["RD_CALIBRATION_FOLDS"] = 3
+            refit_base = checkpoint_policy == legacy
+            if refit_base and self._checkpoint_enabled() and path.resolve().parent == self._checkpoint_dir().resolve():
+                raise ValueError("Set TRAINER.BiMC.CHECKPOINT.DIR to a separate directory for the refitted Base.")
+        if checkpoint_policy != configured_policy and not refit_base:
             raise ValueError(
                 "Checkpoint expansion policy does not match the configured Session-level "
                 f"contract: {checkpoint_policy} versus {configured_policy}."
@@ -1387,10 +1398,12 @@ class Runner:
                 raise ValueError(
                     f"Checkpoint task accuracy history for session {session_index} is incomplete or non-finite."
                 )
-        if restore_base_thresholds:
-            self._restore_base_thresholds()
-            payload["task_states"][0]["rd_threshold_validation"] = self._base_pcdmoe_thresholds(
-                None, None, None)
+        if refit_base:
+            self._base_for_refit = payload["task_states"][0]
+            self._restore_rng_state(payload.get("rng_state"))
+            print(f"=> [Base-Refit] Loaded frozen encoder and templates from {path}. "
+                  f"Previous S0={acc_list[0]:.2f}%. Re-evaluating Session 0.")
+            return
         self._resume_state_dict_list = payload.get("task_states", [])
         self.acc_list = list(acc_list)
         self.task_acc_list = [list(values) for values in task_acc_list]
@@ -1728,14 +1741,26 @@ class Runner:
             raise RuntimeError("Base RD reference split is empty, overlapping or incomplete.")
         return calibration_mask, threshold_mask
 
-    @staticmethod
     @torch.no_grad()
-    def _set_base_threshold(block_idx, adapter, threshold_values):
+    def _set_base_threshold(self, block_idx, adapter, threshold_values, labels):
         validation_z = adapter.descriptor_scores(threshold_values, require_ready=True).float()
         best = validation_z.min(dim=1).values
         if best.numel() == 0 or not torch.isfinite(best).all():
             raise FloatingPointError(f"Block {block_idx} Base threshold validation produced invalid scores.")
-        threshold = float(best.max().item())
+        threshold = float(best.max())
+        settings = self._pcdmoe()
+        if self._uses_semantic_relation_transfer() and _cfg_value(settings, "ROBUST_RD", False):
+            # The deployment statistic is the maximum of K class medians.
+            # Under independent classes its CDF is F(t)^K. Estimate F from
+            # the actual holdout classes without sampling pseudo-sessions.
+            way = int(self.cfg.DATASET.NUM_INC_CLS)
+            if way < 1 or not 0 < settings.RD_QUANTILE < 1:
+                raise ValueError("RD calibration requires positive way and RD_QUANTILE in (0, 1).")
+            q = float(settings.RD_QUANTILE) ** (1.0 / way)
+            medians = class_medians(best, labels.to(best.device))
+            threshold = float(medians.quantile(q))
+            print(f"=> [RD-Reference][B{block_idx}] classes={medians.numel()} "
+                  f"median_quantile={q:.6f} sample_max={float(best.max()):.6f}")
         adapter.set_expansion_threshold(threshold)
         print(f"=> [AE-Threshold][B{block_idx}] threshold={threshold:.6f} "
               f"validation_sources={threshold_values.size(0)}")
@@ -1750,7 +1775,8 @@ class Runner:
                 raise ValueError("Base threshold recovery requires the original ordered reference sources.")
             _, mask = self._split_base_rd_reference_rows(
                 rows["labels"], rows["source_ids"], torch.ones_like(rows["labels"], dtype=torch.bool))
-            self._set_base_threshold(block, adapter, rows["expert_in"][mask].to(self.device).float())
+            self._set_base_threshold(block, adapter, rows["expert_in"][mask].to(self.device).float(),
+                                     rows["labels"][mask])
         print("=> [Resume] Restored independent Base thresholds using frozen Session 0 RDs.")
 
     def _train_base_descriptors(self, train_loader, extract_loader):
@@ -1814,7 +1840,7 @@ class Runner:
                     raise RuntimeError("Base RD failed to calibrate reconstruction statistics.")
                 print(f"=> [AE-Descriptor][B{block_idx}][E{expert_id}] loss={loss:.6f} "
                       f"mean={descriptor.error_mean.item():.6f} std={descriptor.error_std.item():.6f}")
-            self._set_base_threshold(block_idx, adapter, threshold_values)
+            self._set_base_threshold(block_idx, adapter, threshold_values, ref_y[threshold_mask])
             adapter.freeze_all()
         if not self.base_reference_source_ids:
             raise RuntimeError("Base RD calibration produced no reference sources.")
@@ -2775,8 +2801,19 @@ class Runner:
         graph = semantic_relation_graph(merged["text_features"])
         weight = states[0]["visual_relation_weight"].to(device=visual.device, dtype=torch.float32)
         bank = transfer_visual_prototypes(visual, graph, weight)
-        print(f"=> [Semantic-Relation] classes={ids.numel()} metric=cosine", flush=True)
-        return {"class_ids": ids, "image_proto": bank, "prototype_calibration": "semantic_relation_transfer"}
+        raw = F.normalize(visual.float(), dim=-1)
+        projected = F.normalize(bank, dim=-1)
+        if not torch.isfinite(projected).all() or (projected.norm(dim=1) < 0.99).any():
+            raise FloatingPointError("Invalid visual center after relation transfer.")
+        pairs = ~torch.eye(len(ids), dtype=torch.bool, device=ids.device)
+        geometry = {
+            "raw_pair_cos": float((raw @ raw.T)[pairs].mean()) if len(ids) > 1 else None,
+            "graph_pair_cos": float((projected @ projected.T)[pairs].mean()) if len(ids) > 1 else None,
+            "min_raw_graph_cos": float((raw * projected).sum(1).min()),
+        }
+        print(f"=> [Semantic-Relation] classes={ids.numel()} {json.dumps(geometry)}", flush=True)
+        return {"class_ids": ids, "image_proto": bank, "prototype_calibration": "semantic_relation_transfer",
+                "diagnostic_raw_centers": raw, "relation_geometry": geometry}
 
     def _build_incremental_bank(self, loader, class_index, old_states, semantic_proto=None, *,
                                 bilevel_context=None):
@@ -2877,7 +2914,8 @@ class Runner:
         folds = int(settings.RD_CALIBRATION_FOLDS)
         if folds == 0:
             return {
-                "method": "source_exclusive_base_reference_max",
+                "method": ("source_exclusive_base_class_medians" if self._uses_semantic_relation_transfer()
+                           else "source_exclusive_base_reference_max"),
                 "fold_calibration": "disabled",
                 "thresholds": {block: adapter.get_expansion_threshold()
                                for block, adapter in self._moe_adapters()},
@@ -4206,18 +4244,28 @@ class Runner:
         min_aa = float(_cfg_value(settings, "MIN_FINAL_AA", 0.0))
         baseline = thresholds[session_id]
         failed_targets = []
-        rules = [f"Current>{baseline:.3f}%"]
-        if value <= baseline:
+        inclusive = bool(_cfg_value(settings, "ALLOW_EQUAL", False))
+        rules = [f"Current{'>=' if inclusive else '>'}{baseline:.3f}%"]
+        if value < baseline or (not inclusive and value == baseline):
             failed_targets.append("Current")
         if max_pd is not None:
-            rules.append(f"PD<{max_pd:.3f}")
-            if pd >= max_pd:
+            rules.append(f"PD{'<=' if inclusive else '<'}{max_pd:.3f}")
+            if round(pd, 8) > max_pd or (not inclusive and pd >= max_pd):
                 failed_targets.append("PD")
         if final_session and min_aa > 0:
             rules.append(f"AA>={min_aa:.3f}")
             if aa < min_aa:
                 failed_targets.append("AA")
 
+        task_baseline = _cfg_value(settings, "TASK_BASELINE", [])
+        task_delta = []
+        if task_baseline:
+            reference = task_baseline[session_id]
+            if len(reference) != len(accuracy["task_acc"]):
+                raise ValueError("Task baseline must have one entry per seen task.")
+            task_delta = [round(float(actual) - target, 2)
+                          for actual, target in zip(accuracy["task_acc"], reference)]
+            print(f"=> [Task-Delta][S{session_id}] pp={task_delta}", flush=True)
         status = "MISS" if failed_targets else "PASS"
         print(f"=> [Performance-{status}] Session={session_id} Current={value:.3f}% PD={pd:.3f} "
               f"AA={aa:.3f} targets=({', '.join(rules)}) "
@@ -4226,6 +4274,8 @@ class Runner:
             "passed": not failed_targets,
             "failed_targets": failed_targets,
             "session_baseline": baseline,
+            "current_delta_pp": round(value - baseline, 2),
+            "task_delta_pp": task_delta,
             "max_final_pd": max_pd,
             "min_final_aa": min_aa if final_session and min_aa > 0 else None,
         }
@@ -4294,7 +4344,15 @@ class Runner:
             session_snapshot = self._snapshot_session_transaction(state_dict_list)
             try:
                 finish_stage("setup")
-                if task_id == 0:
+                if task_id == 0 and getattr(self, "_base_for_refit", None) is not None:
+                    state = dict(self._base_for_refit)
+                    if self._pcdmoe().ROBUST_RD:
+                        self._restore_base_thresholds()
+                        state["rd_threshold_validation"] = self._base_pcdmoe_thresholds(None, None, None)
+                    self._refine_base_bank(state, extract_loader, None, None)
+                    self._capture_base_reference_accuracy_anchor(state)
+                    finish_stage("base_refit")
+                elif task_id == 0:
                     state = self.model_without_dp.build_task_statistics(
                         class_names, extract_loader, class_index,
                         )
@@ -4399,7 +4457,8 @@ class Runner:
                 finish_stage("evaluation")
                 initial_accuracy = float(self.acc_list[0]) if self.acc_list else float(acc["mean_acc"])
                 acc["performance_drop"] = initial_accuracy - float(acc["mean_acc"])
-                self.acc_list.append(round(acc["mean_acc"], 3))
+                self.acc_list.append(round(float(acc["mean_acc"]), 3))
+                acc["task_acc"] = [float(value) for value in acc["task_acc"]]
                 acc["average_accuracy"] = float(np.mean(self.acc_list))
                 acceptance = self._report_performance_acceptance(task_id, acc)
                 if acceptance is not None:
@@ -4444,6 +4503,8 @@ class Runner:
         class_ids = torch.as_tensor(state_dict["class_ids"], device=self.device, dtype=torch.long)
         test_loader = self.data_manager.get_dataloader(task_id, source="test", mode="test")
         all_logits, all_targets = [], []
+        raw_centers = state_dict.get("diagnostic_raw_centers")
+        raw_scores = []
         amp = torch.device(self.device).type == "cuda" and self.cfg.TRAINER.BiMC.PREC == "amp"
         for batch in tqdm(test_loader, desc=f"Global Prototype Eval {task_id}"):
             images, labels = self.parse_batch(batch)
@@ -4453,10 +4514,24 @@ class Runner:
                 visual = self.model_without_dp.extract_img_feature(images)
             features = metric_unit(visual, metric)
             all_logits.append(100.0 * features @ prototypes.t())
+            if raw_centers is not None:
+                raw_scores.append(100.0 * features @ raw_centers.T)
             all_targets.append(labels)
         logits = torch.cat(all_logits, dim=0)
         targets = torch.cat(all_targets, dim=0)
         result = self.evaluator.calc_accuracy(logits, targets, task_id, class_ids=class_ids)
+        if raw_centers is not None:
+            # Compare on the exact same held-out images. These diagnostics
+            # never affect checkpoint selection, training or prediction.
+            raw = self.evaluator.calc_accuracy(torch.cat(raw_scores), targets, task_id, class_ids=class_ids)
+            comparison = {
+                "raw_acc": float(raw["mean_acc"]), "graph_acc": float(result["mean_acc"]),
+                "delta_pp": round(float(result["mean_acc"] - raw["mean_acc"]), 2),
+                "raw_task_acc": [float(value) for value in raw["task_acc"]],
+                **state_dict["relation_geometry"],
+            }
+            result["relation_diagnostics"] = comparison
+            print(f"=> [Relation-Eval][S{task_id}] {json.dumps(comparison)}", flush=True)
         result["error_flow"] = self.evaluator.error_flow(
             logits, targets, task_id, class_ids=class_ids)
         if task_id > 0:

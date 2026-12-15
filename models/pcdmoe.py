@@ -336,16 +336,23 @@ def semantic_relation_graph(text_prototypes):
 
 
 def transfer_visual_prototypes(visual, graph, weight):
-    """Apply the graph to visual nodes, then project within the visual space."""
-    return F.relu((graph @ visual.float()) @ weight)
+    """Learn a bounded, signed graph correction in the original CLIP coordinates."""
+    nodes = F.normalize(visual.float(), dim=-1)
+    # The common component dominates a dense cosine graph of fine-grained
+    # classes. Propagate only between-class variation through the graph.
+    message = graph @ (nodes - nodes.mean(dim=0, keepdim=True))
+    delta = F.normalize(message, dim=-1, eps=1e-6) @ weight
+    # At W=0 the map is the identity. Limit the displacement of every unit
+    # prototype, including unseen classes, to 0.1 (at most 5.74 degrees).
+    return nodes + delta / (10.0 * delta.norm(dim=-1, keepdim=True)).clamp_min(1.0)
 
 
 def fit_visual_relation_weight(features, labels, visual, text, *, epochs, lr, batch_size, scale):
     """Fit W_v with labeled Base training features and the global cosine classifier."""
-    graph = semantic_relation_graph(text)
+    graph = semantic_relation_graph(text.to(visual.device))
     features = F.normalize(features.detach().float(), dim=-1)
     visual = visual.detach().float()
-    weight = nn.Parameter(torch.eye(visual.size(1), device=visual.device))
+    weight = nn.Parameter(visual.new_zeros((visual.size(1), visual.size(1))))
     optimizer = torch.optim.AdamW([weight], lr=lr, weight_decay=0.0)
     for _ in range(epochs):
         for rows in torch.randperm(len(labels), device=labels.device).split(batch_size):

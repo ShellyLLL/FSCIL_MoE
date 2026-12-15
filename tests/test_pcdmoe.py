@@ -18,13 +18,27 @@ class PCDMoETests(unittest.TestCase):
         torch.testing.assert_close(graph, expected_graph)
         visual = torch.tensor([[1., 0., 0.], [0., 0., 1.]])
         weight = torch.tensor([[0., 1., 0.], [1., 0., 0.], [0., 1., 1.]])
-        expected = torch.tensor([[0., 1., 0.], [0., 1., 2. / 1.4]])
+        expected = visual + torch.tensor([[0., 0., -.1], [0., 0., .1]])
         torch.testing.assert_close(transfer_visual_prototypes(visual, graph, weight), expected)
 
         signed_text = torch.tensor([[1., 0.], [-1., 0.], [-1., 0.], [-1., 0.]])
         signed = semantic_relation_graph(signed_text)
         self.assertTrue(torch.isfinite(signed).all())
         torch.testing.assert_close(signed, signed.T)
+
+    def test_dense_relation_preserves_signed_centers_as_classes_arrive(self):
+        generator = torch.Generator().manual_seed(17)
+        shared = torch.randn(1, 64, generator=generator)
+        visual = F.normalize(shared + torch.randn(200, 64, generator=generator), dim=-1)
+        text = shared + .03 * torch.randn(200, 64, generator=generator)
+        weight = 100 * torch.randn(64, 64, generator=generator)
+        for count in (100, 110, 200):
+            graph = semantic_relation_graph(text[:count])
+            raw = visual[:count]
+            torch.testing.assert_close(transfer_visual_prototypes(raw, graph, weight * 0), raw)
+            bank = transfer_visual_prototypes(raw, graph, weight)
+            self.assertLessEqual(float((bank - raw).norm(dim=1).max()), .10001)
+            self.assertTrue(torch.equal((raw @ F.normalize(bank, dim=-1).T).argmax(1), torch.arange(count)))
 
     def test_relation_weight_learns_using_base_visual_training_labels(self):
         text = torch.tensor([[1., 0.], [.8, .6]])
@@ -40,7 +54,7 @@ class PCDMoETests(unittest.TestCase):
         weight = fit_visual_relation_weight(features, labels, visual, text, epochs=6,
                                            lr=.1, batch_size=4, scale=5.0)
         self.assertFalse(weight.requires_grad)
-        self.assertLess(float(loss(weight)), float(loss(torch.eye(2))))
+        self.assertLess(float(loss(weight)), float(loss(torch.zeros_like(weight))))
 
     def test_one_outlier_cannot_trigger_five_shot_but_one_shot_can(self):
         class Adapter:
@@ -246,6 +260,20 @@ class ActivationTests(unittest.TestCase):
 
 
 class RDCalibrationTests(unittest.TestCase):
+    def test_reference_threshold_uses_class_medians_and_current_way(self):
+        from engine.engine import Runner
+        from main import setup_cfg
+        runner = Runner.__new__(Runner)
+        runner.cfg = setup_cfg("configs/datasets/cub200.yaml", "configs/trainers/pcdmoe_cub200_5shot.yaml")
+        thresholds = []
+        adapter = SimpleNamespace(descriptor_scores=lambda x, require_ready: x,
+                                  set_expansion_threshold=thresholds.append)
+        labels = torch.arange(100).repeat_interleave(3)
+        scores = labels.float().reshape(-1, 1).repeat(1, 2)
+        scores[0] = 10000.
+        runner._set_base_threshold(8, adapter, scores, labels)
+        self.assertAlmostEqual(thresholds[0], float(torch.arange(100.).quantile(.95 ** .1)), places=5)
+
     def test_base_resume_scores_only_original_threshold_sources(self):
         from engine.engine import Runner
 
@@ -283,7 +311,8 @@ class RDCalibrationTests(unittest.TestCase):
                 policy = runner._expansion_policy()
                 self.assertEqual(policy["session_statistic"], "max_class_median_min_historical_rd_z")
                 self.assertEqual(policy["expert_initialization"], "base_fomaml_layer_template")
-                self.assertEqual(policy["rd_validation"], "source_exclusive_base_reference_max")
+                self.assertEqual(policy["rd_validation"], "source_exclusive_base_class_medians")
+                self.assertEqual(policy["semantic_relation_transfer"]["version"], 2)
                 report = runner._base_pcdmoe_thresholds(None, None, None)
                 self.assertEqual(report["thresholds"], {8: 1.75})
                 self.assertEqual(report["fold_calibration"], "disabled")
@@ -339,6 +368,22 @@ class RDCalibrationTests(unittest.TestCase):
 
 
 class PerformanceAcceptanceTests(unittest.TestCase):
+    def test_cub_target_includes_an_exact_match(self):
+        from engine.engine import Runner
+        from main import setup_cfg
+        runner = Runner.__new__(Runner)
+        runner.cfg = setup_cfg("configs/datasets/cub200.yaml", "configs/trainers/pcdmoe_cub200_5shot.yaml")
+        settings = runner.cfg.TRAINER.BiMC.PERFORMANCE_ACCEPTANCE
+        scores = settings.SESSION_BASELINE
+        for index, score in enumerate(scores):
+            acceptance = runner._report_performance_acceptance(index, {
+                "mean_acc": score, "performance_drop": scores[0] - score,
+                "average_accuracy": sum(scores[:index+1]) / (index+1),
+                "task_acc": settings.TASK_BASELINE[index],
+            })
+            self.assertTrue(acceptance["passed"])
+            self.assertEqual(acceptance["task_delta_pp"], [0.] * (index + 1))
+
     def test_reports_strict_current_and_final_pd_targets_without_raising(self):
         from engine.engine import Runner
         runner = Runner.__new__(Runner)

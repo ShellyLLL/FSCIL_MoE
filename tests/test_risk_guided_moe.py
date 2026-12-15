@@ -861,6 +861,32 @@ class UnifiedDynamicMoETests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,message):
                 invalid_calibration_runner._load_resume_checkpoint_if_requested()
 
+            if use_relation:
+                # Version 1 weights only have meaning under the old transform.
+                # Refit Base and discard the previous accuracy history.
+                cfg.defrost()
+                cfg.TRAINER.BiMC.CHECKPOINT.RESUME = directory + "/v1.pth"
+                cfg.TRAINER.BiMC.CHECKPOINT.DIR = directory + "/refit"
+                cfg.freeze()
+                old_runner = Runner.__new__(Runner)
+                old_runner.cfg = cfg
+                old_runner.model = old_runner.model_without_dp = make_bimc(ready_adapter())
+                old_runner.data_manager = FakeCheckpointDataManager()
+                old_runner.device = torch.device("cpu")
+                old_runner._resume_completed_session = -1
+                old_runner.acc_list = []
+                for payload in (resumed_payload, saved_payload):
+                    payload["expansion_policy"]["semantic_relation_transfer"]["version"] = 1
+                    torch.save(payload, cfg.TRAINER.BiMC.CHECKPOINT.RESUME)
+                    if payload["completed_session"] > 0:
+                        with self.assertRaisesRegex(ValueError, "session_00"):
+                            old_runner._load_resume_checkpoint_if_requested()
+                    else:
+                        old_runner._load_resume_checkpoint_if_requested()
+                        self.assertEqual(old_runner._resume_completed_session, -1)
+                        self.assertEqual(old_runner.acc_list, [])
+                        torch.testing.assert_close(old_runner._base_for_refit["image_proto"], base_state["image_proto"])
+
     def test_incremental_wrapper_rollback_restores_parameter_trainability(self):
         adapter=ready_adapter()
         adapter.freeze_all()
