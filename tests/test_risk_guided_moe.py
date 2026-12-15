@@ -865,6 +865,7 @@ class UnifiedDynamicMoETests(unittest.TestCase):
                 invalid_calibration_runner._load_resume_checkpoint_if_requested()
 
             if use_relation:
+                # Version 1 weights only have meaning under the old transform.
                 # Refit Base and discard the previous accuracy history.
                 cfg.defrost()
                 cfg.TRAINER.BiMC.CHECKPOINT.RESUME = directory + "/v1.pth"
@@ -877,19 +878,16 @@ class UnifiedDynamicMoETests(unittest.TestCase):
                 old_runner.device = torch.device("cpu")
                 old_runner._resume_completed_session = -1
                 old_runner.acc_list = []
-                for version in (1, 2, 3):
+                for version in (1, 2):
                     for current in (resumed_payload, saved_payload):
                         payload = copy.deepcopy(current)
                         policy = payload["expansion_policy"]
                         policy["semantic_relation_transfer"]["version"] = version
-                        if version == 3:
-                            policy["semantic_relation_transfer"]["metric"] = "within_class_shrinkage_whitening"
-                        else:
-                            policy["semantic_relation_transfer"].pop("metric")
-                            policy["semantic_relation_transfer"].pop("expert_admission")
-                            policy["base_prototype"] = "base_training_visual_mean"
-                            policy["base_lifecycle"] = "base_moe_then_rd_holdout_then_relation_fit_then_meta"
-                            payload["task_states"][0]["support_count"] = torch.tensor([2])
+                        policy["semantic_relation_transfer"].pop("metric")
+                        policy["semantic_relation_transfer"].pop("expert_admission")
+                        policy["base_prototype"] = "base_training_visual_mean"
+                        policy["base_lifecycle"] = "base_moe_then_rd_holdout_then_relation_fit_then_meta"
+                        payload["task_states"][0]["support_count"] = torch.tensor([2])
                         torch.save(payload, cfg.TRAINER.BiMC.CHECKPOINT.RESUME)
                         if payload["completed_session"] > 0:
                             with self.assertRaisesRegex(ValueError, "session_00"):

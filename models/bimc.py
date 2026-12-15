@@ -53,21 +53,13 @@ def build_support_cache_from_embeddings(features, labels, source_ids, class_inde
         if labels[sources.eq(source)].unique().numel() != 1:
             raise ValueError("A Support source cannot belong to multiple classes.")
     prototypes, counts = [], []
-    leave_one_out = torch.empty_like(features)
     for class_id in classes:
         selected = labels.eq(class_id)
-        identities, inverse = sources[selected].unique(sorted=True, return_inverse=True)
-        class_features = features[selected]
-        rows = class_features.new_zeros((identities.numel(), features.size(1)))
-        rows.index_add_(0, inverse, class_features)
-        rows = rows / torch.bincount(inverse, minlength=len(identities))[:, None]
-        full = F.normalize(rows.mean(0), dim=-1)
-        prototypes.append(full)
-        remaining = rows.sum(0, keepdim=True) - rows if len(identities) > 1 else rows
-        leave_one_out[selected] = F.normalize(remaining, dim=-1)[inverse]
+        identities = sources[selected].unique(sorted=True)
+        rows = torch.stack([features[selected & sources.eq(sid)].mean(0) for sid in identities])
+        prototypes.append(F.normalize(rows.mean(0), dim=-1))
         counts.append(identities.numel())
     return {"classes": classes, "labels": labels, "source_ids": sources, "features": features,
-            "leave_one_out": leave_one_out,
             "visual_prototypes": torch.stack(prototypes),
             "support_count": torch.tensor(counts, device=features.device, dtype=torch.long)}
 

@@ -164,16 +164,11 @@ class SessionLifecycleTests(unittest.TestCase):
         runner._train_base_descriptors = lambda *args: None
         runner.train_base_task(state, support, support)
         model.eval()
-        few_shot = [make_batch(0, torch.eye(8)[0] + .02, 30), make_batch(1, torch.eye(8)[1] + .02, 40)]
-        query = [make_batch(0, torch.eye(8)[0] - .02, 50), make_batch(1, torch.eye(8)[1] - .02, 60)]
-        initial_matrix = torch.eye(8)
-        runner._refine_base_bank(state, support, few_shot, query)
-        self.assertEqual(state["support_count"].tolist(), [24, 24])
+        runner._refine_base_bank(state, support, None, None)
+        self.assertEqual(state["support_count"].tolist(), [8, 8])
         self.assertEqual(state["prototype_calibration"], "semantic_relation_transfer")
         self.assertEqual(state["base_bank_refinement"]["family"], "shared_visual")
-        matrix = state["base_metric"]["matrix"]
-        self.assertTrue(torch.linalg.svdvals(matrix).gt(0).all())
-        self.assertFalse(torch.allclose(matrix, initial_matrix))
+        self.assertTrue(torch.linalg.eigvalsh(state["base_metric"]["matrix"]).gt(0).all())
         self.assertFalse(state["visual_relation_weight"].requires_grad)
         self.assertFalse(torch.equal(state["visual_relation_weight"], torch.eye(8)))
         self.assertIsNone(model.clip_model.logit_scale.grad)
@@ -288,11 +283,6 @@ class SessionLifecycleTests(unittest.TestCase):
         }
         if use_relation:
             base_state["visual_relation_weight"] = torch.eye(8)
-            base_state["base_metric"] = {"matrix": torch.eye(8), "center": torch.zeros(8), "version": 1}
-            model.template = None
-            model.inference_text_feature = lambda names, template, start: (
-                torch.eye(8)[start:start + len(names)], None,
-            )
 
             def build_frozen_stats(names, loader, class_ids):
                 runner._assert_moe_frozen("test Support feature extraction")
@@ -423,8 +413,7 @@ class SessionLifecycleTests(unittest.TestCase):
             self.assertEqual(len(history["layer_feature_preservation_loss"]), 2)
             self.assertEqual(
                 history["prototype_refresh_policy"],
-                "rebuild_leave_one_source_out_bank_before_every_optimizer_update" if use_relation
-                else "rebuild_source_exclusive_support_bank_before_every_optimizer_update",
+                "rebuild_source_exclusive_support_bank_before_every_optimizer_update",
             )
             self.assertEqual(history["prototype_feature_mode"], "deterministic_eval_with_query_gradients")
             self.assertEqual(history["prototype_refreshes_per_epoch"], [2,2])

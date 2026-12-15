@@ -106,7 +106,7 @@ TRAINER:
       MIN_FINAL_AA: 80.12909
     CHECKPOINT:
       ENABLE: true
-      DIR: checkpoints/pcmoe_cub200_relation_v4
+      DIR: checkpoints/pcmoe_cub200_relation_v3
       RESUME: ''
       SAVE_EVERY_SESSION: true
     OPTIM:

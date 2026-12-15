@@ -22,8 +22,7 @@ from models.pcdmoe import (build_base_bank, capture_birth_targets, class_medians
                           metric_unit, new_expert_activation_loss, rd_responsibilities, replay_birth_loss, select_base_bank, select_shared_visual_metric, shared_visual_metric, session_scores,
                           validate_birth_targets, load_class_heldout_recipe, base_transfer_objective,
                           reset_validation_descriptors, global_anchor_objective, base_visual_geometry_loss,
-                          fit_few_shot_visual_classifier, fit_visual_relation_weight, semantic_relation_graph,
-                          transfer_visual_prototypes)
+                          fit_visual_relation_weight, semantic_relation_graph, transfer_visual_prototypes)
 from utils.evaluator import AccuracyEvaluator
 
 
@@ -442,14 +441,14 @@ class Runner:
                 policy["threshold_calibration"] = "base_class_novelty_quantile"
                 policy["session_statistic"] = "max_class_min_historical_rd_median_z"
             policy["semantic_relation_transfer"] = {
-                "version": 4,
+                "version": 3,
                 "base_semantic_ce_weight": option.BASE_SEMANTIC_CE_WEIGHT,
                 "base_visual_geometry_weight": option.BASE_VISUAL_GEOMETRY_WEIGHT,
                 "epochs": option.RELATION_EPOCHS,
                 "lr": option.RELATION_LR,
                 "batch_size": self.cfg.DATALOADER.TRAIN.BATCH_SIZE_BASE,
                 "prototype_views": option.PROTOTYPE_VIEWS,
-                "metric": "few_shot_refined_within_class_whitening",
+                "metric": "within_class_shrinkage_whitening",
                 "expert_admission": bool(_cfg_value(moe, "FEATURE_SPACE_HARD_ADMISSION", False)),
             }
         return policy
@@ -818,15 +817,14 @@ class Runner:
             if checkpoint_policy == configured_policy and changes:
                 print(f"=> [Resume-Loss-Override] Session={completed_session + 1} "
                       + ", ".join(changes), flush=True)
-        # Refit the classifier before replaying expansion under the new policy.
+        # Older versions used a different classifier and novelty statistic. Only a completed Base can
+        # be refitted before any expansion or cross-session evaluation.
         refit_base = False
         saved_relation = checkpoint_policy.get("semantic_relation_transfer") if isinstance(checkpoint_policy, dict) else None
-        legacy = None
-        if self._uses_semantic_relation_transfer() and isinstance(saved_relation, dict) and saved_relation.get("version") == 3:
-            legacy = copy.deepcopy(configured_policy)
-            legacy["semantic_relation_transfer"].update(version=3, metric="within_class_shrinkage_whitening")
         if (self._uses_semantic_relation_transfer() and isinstance(saved_relation, dict)
                 and saved_relation.get("version") in (1, 2)):
+            if completed_session != 0:
+                raise ValueError("Use the original session_00.pth to refit the visual relation transform.")
             legacy = copy.deepcopy(configured_policy)
             legacy["semantic_relation_transfer"]["version"] = saved_relation["version"]
             legacy["semantic_relation_transfer"].pop("metric")
@@ -847,9 +845,6 @@ class Runner:
                     legacy["rd_validation"] = "class_heldout_fresh_rd_initialization_false_trigger_budget"
                     legacy["threshold_calibration"] = "class_heldout_quantile_under_false_trigger_budget"
                     legacy["pcdmoe"]["RD_CALIBRATION_FOLDS"] = 3
-        if legacy is not None:
-            if completed_session != 0:
-                raise ValueError("Use the original session_00.pth to refit the visual relation transform.")
             refit_base = checkpoint_policy == legacy
             if refit_base and self._checkpoint_enabled() and path.resolve().parent == self._checkpoint_dir().resolve():
                 raise ValueError("Set TRAINER.BiMC.CHECKPOINT.DIR to a separate directory for the refitted Base.")
@@ -858,7 +853,6 @@ class Runner:
                 "Checkpoint expansion policy does not match the configured Session-level "
                 f"contract: {checkpoint_policy} versus {configured_policy}."
             )
-        full_relation_bank = not refit_base or saved_relation["version"] >= 3
         support_shot = int(_cfg_value(
             self._visual_moe_cfg(), "SEMANTIC_CALIBRATION_SUPPORT_SHOT", 5
         ))
@@ -1097,7 +1091,7 @@ class Runner:
                             or not weight.is_floating_point() or not torch.isfinite(weight).all()
                             or calibrated_alpha != 0.0):
                         raise ValueError("Checkpoint Base visual relation transform is invalid.")
-                    if full_relation_bank and state.get("base_bank_refinement", {}).get("family") != "shared_visual":
+                    if not refit_base and state.get("base_bank_refinement", {}).get("family") != "shared_visual":
                         raise ValueError("Checkpoint relation classifier is missing its shared visual metric.")
             elif session_index == 0 and state.get("prototype_calibration") == "bimc":
                 if not self._uses_bilevel_calibration():
@@ -1206,7 +1200,7 @@ class Runner:
             )
             support_count = torch.as_tensor(state["support_count"], dtype=torch.long).reshape(-1)
             prototype_source_to_class = dict(state_source_to_class)
-            if session_index == 0 and relation_state and full_relation_bank:
+            if session_index == 0 and relation_state and not refit_base:
                 prototype_source_to_class = base_source_to_class
             if session_index == 0 and bool(_cfg_value(settings, "PURE_VISUAL_BANK", False)):
                 for source_id in stored_semantic_split["support_source_ids"]:
@@ -2874,10 +2868,8 @@ class Runner:
         if ids.unique().numel() != ids.numel():
             raise ValueError("Global prototype bank contains duplicate class IDs.")
         global_full = torch.cat((old_visual, novel))
-        relation_support = None
         if relation_graph is not None:
             weight = old_states[0]["visual_relation_weight"].to(self.device)
-            relation_support = (global_full, cache["leave_one_out"].to(self.device), relation_graph, weight)
             global_full = transfer_visual_prototypes(global_full, relation_graph, weight, old_states[0]["base_metric"])
             novel = global_full[len(old_ids):]
         return {"classes": classes, "features": cache["features"].to(self.device),
@@ -2885,17 +2877,8 @@ class Runner:
                 "novel_full": novel, "novel_full_raw": raw, "novel_support_count": counts,
                 "semantic_calibration_full": calibration, "global_full": global_full,
                 "global_ids": ids, "old_class_count": old_ids.numel(),
-                "base_metric": old_states[0].get("base_metric"), "relation_support": relation_support}
+                "base_metric": old_states[0].get("base_metric")}
 
-    @staticmethod
-    def _leave_one_source_out_logits(features, targets, rows, bank, scale):
-        """Apply the same graph and metric after removing each query's source."""
-        raw, centers, graph, weight = bank["relation_support"]
-        query_banks = raw.expand(len(rows), -1, -1).clone()
-        query_banks[torch.arange(len(rows), device=raw.device), targets] = centers[rows]
-        metric = bank["base_metric"]
-        prototypes = metric_unit(transfer_visual_prototypes(query_banks, graph, weight, metric), metric)
-        return float(scale) * torch.einsum("bd,bcd->bc", metric_unit(features, metric), prototypes)
 
     def _global_incremental_logits(
         self, images, labels, source_ids, bank, scale, expected_encoder_step=None,
@@ -2912,7 +2895,6 @@ class Runner:
         else:
             features = self.model_without_dp.extract_img_feature(images)
         features = F.normalize(features.float(), dim=-1)
-        targets = self._targets_to_columns(labels, {"class_ids": bank["global_ids"]})
         prototypes = bank["global_full"]
         if source_ids is not None:
             source_ids = torch.as_tensor(source_ids, device=images.device).reshape(-1)
@@ -2932,13 +2914,11 @@ class Runner:
                 raise ValueError(
                     "Training query source ids and labels disagree with the Support bank."
                 )
-            if bank.get("relation_support") is not None:
-                return self._leave_one_source_out_logits(features, targets, rows, bank, scale), targets
         metric = bank.get("base_metric")
         logits = float(scale) * torch.einsum(
             "bd,cd->bc", metric_unit(features, metric), metric_unit(prototypes, metric),
         )
-        return logits, targets
+        return logits, self._targets_to_columns(labels, {"class_ids": bank["global_ids"]})
 
 
     def _base_pcdmoe_thresholds(self, support_loader, query_loader, fit_loader):
@@ -3145,62 +3125,43 @@ class Runner:
             raise ValueError("Base refinement requires a non-empty Base class bank.")
         if use_relation:
             mirror = self.model_without_dp._prototype_view_count() == 2
-            use_episodes = support_loader is not None and query_loader is not None
             features, labels = collect(extract_loader, mirror=mirror)
-            training_centers = F.normalize(torch.stack([
-                features[labels == index].mean(0) for index in range(len(class_ids))]), dim=-1)
             if fit_templates:
                 # FOMAML's fixed bank only sees Base-train sources. The two
                 # episode pools join the deployment bank after meta-training.
-                state["image_proto"] = training_centers
+                state["image_proto"] = F.normalize(torch.stack([
+                    features[labels == index].mean(0) for index in range(len(class_ids))]), dim=-1)
                 state["base_visual_prior"] = state["image_proto"]
                 state["semantic_calibration_alpha"] = 0.0
                 with torch.enable_grad():
                     self._base_pcdmoe_templates(state, support_loader, query_loader)
-            if use_episodes:
+            if support_loader is not None and query_loader is not None:
                 support, support_labels = collect(support_loader, mirror=mirror)
                 query, query_labels = collect(query_loader, mirror=mirror)
-                full_features = torch.cat((features, support, query))
-                full_labels = torch.cat((labels, support_labels, query_labels))
-            else:
-                full_features, full_labels = features, labels
-            centers = F.normalize(torch.stack([full_features[full_labels == index].mean(0)
+                features = torch.cat((features, support, query))
+                labels = torch.cat((labels, support_labels, query_labels))
+            centers = F.normalize(torch.stack([features[labels == index].mean(0)
                                                for index in range(len(class_ids))]), dim=-1)
-            metric = shared_visual_metric(full_features, full_labels, power=0.5, ridge=1.0, centering=0.0)
+            # A single regularized covariance from Base within-class residuals.
+            # Equal shrinkage toward the isotropic covariance keeps the
+            # transform well-conditioned without fitting to test classes.
+            metric = shared_visual_metric(features, labels, power=0.5, ridge=1.0, centering=0.0)
             settings = self._pcdmoe()
-            relation_options = dict(epochs=int(settings.RELATION_EPOCHS), lr=float(settings.RELATION_LR),
-                                    batch_size=int(self.cfg.DATALOADER.TRAIN.BATCH_SIZE_BASE),
-                                    scale=float(self.cfg.TRAINER.BiMC.INCREMENTAL.LOGIT_SCALE))
             with torch.enable_grad():
-                if use_episodes:
-                    dataset = getattr(self.cfg, "DATASET", None)
-                    available_shot = int(torch.bincount(support_labels, minlength=len(class_ids)).min())
-                    shot = min(int(_cfg_value(dataset, "NUM_INC_SHOT", available_shot)), available_shot)
-                    if shot < 1:
-                        raise ValueError("Base few-shot classifier needs Support sources for every class.")
-                    support_centers = F.normalize(torch.stack([support[support_labels == index][:shot].mean(0)
-                                                              for index in range(len(class_ids))]), dim=-1)
-                    way = int(_cfg_value(dataset, "NUM_INC_CLS", len(class_ids) - 1))
-                    initial_weight = state.get("visual_relation_weight") if isinstance(state.get("base_metric"), dict) else None
-                    weight, metric = fit_few_shot_visual_classifier(
-                        features, labels, training_centers, state["text_features"], metric,
-                        support_centers, (query, query_labels), way=way,
-                        initial_weight=initial_weight, **relation_options,
-                    )
-                else:
-                    weight = fit_visual_relation_weight(features, labels, centers, state["text_features"],
-                                                        metric=metric, **relation_options)
+                weight = fit_visual_relation_weight(
+                    features, labels, centers, state["text_features"], metric=metric,
+                    epochs=int(settings.RELATION_EPOCHS), lr=float(settings.RELATION_LR),
+                    batch_size=int(self.cfg.DATALOADER.TRAIN.BATCH_SIZE_BASE),
+                    scale=float(self.cfg.TRAINER.BiMC.INCREMENTAL.LOGIT_SCALE),
+                )
             state.update(image_proto=centers, base_visual_prior=centers, base_metric=metric,
                          visual_relation_weight=weight, prototype_calibration="semantic_relation_transfer",
                          base_bank_refinement={"family": "shared_visual", "power": .5,
                                                "penalty": 1.0, "centering": 0.0},
-                         support_count=torch.bincount(full_labels, minlength=len(class_ids)), sample_cnt=len(full_labels))
+                         support_count=torch.bincount(labels, minlength=len(class_ids)), sample_cnt=len(labels))
             self.model_without_dp.base_enhanced_visual_prototype = centers.detach().clone()
-            print(f"=> [Base-Visual-Metric] sources={len(full_labels)} classes={len(class_ids)} "
+            print(f"=> [Base-Visual-Metric] sources={len(labels)} classes={len(class_ids)} "
                   f"within_class_shrinkage=0.5 views={self.model_without_dp._prototype_view_count()}", flush=True)
-            if use_episodes:
-                print(f"=> [Base-Few-Shot-Classifier] way={way} shot={shot} "
-                      f"support_sources={shot * len(class_ids)} query_sources={len(query_labels)}", flush=True)
             return
         if use_bilevel:
             mirror = self.model_without_dp._prototype_view_count() == 2
@@ -3558,8 +3519,7 @@ class Runner:
             raise
 
     @torch.no_grad()
-    def _admit_incremental_expert(self, block_idx, adapter, old_states, entry_features=None, *,
-                                  support_margin=None, previous_margin=None):
+    def _admit_incremental_expert(self, block_idx, adapter, old_states, entry_features=None):
         """Back off only the candidate router bias before admitting its layer."""
         bias = adapter.router.columns[-1].bias
         learned = bias.detach().clone()
@@ -3584,39 +3544,15 @@ class Runner:
                 "historical_within_target": None if history is None else history["within_target"],
             }
             trials.append(trial)
-            if history is None or not history["within_target"]:
-                continue
-            if previous_margin is not None:
-                gain = support_margin() - previous_margin
-                trial["support_margin_gain"] = gain
-                if gain <= 1e-4:
-                    continue
-            gain_summary = f" support_margin_gain={trial['support_margin_gain']:.6f}" if previous_margin is not None else ""
-            print(f"=> [Expert-Admission][B{block_idx}] accepted bias_reduction={reduction:.1f}{gain_summary}")
-            return {"accepted": True, "trials": trials}
+            if history is not None and history["within_target"]:
+                print(f"=> [Expert-Admission][B{block_idx}] accepted bias_reduction={reduction:.1f}")
+                return {"accepted": True, "trials": trials}
 
         # Adding the candidate left all historical columns, experts and RDs
         # frozen. Removing its paired modules recovers the pre-proposal pool.
         adapter.remove_newest_expert()
-        tested_gains = [trial["support_margin_gain"] for trial in trials if "support_margin_gain" in trial]
-        gain_summary = f" best_support_margin_gain={max(tested_gains):.6f}" if tested_gains else ""
-        print(f"=> [Expert-Admission][B{block_idx}] rejected; reusing frozen pool{gain_summary}")
+        print(f"=> [Expert-Admission][B{block_idx}] rejected; reusing frozen pool")
         return {"accepted": False, "trials": trials}
-
-    @torch.no_grad()
-    def _triggered_support_margin(self, batches, class_index, old_states, graph, triggering_sources, scale):
-        bank = self._build_incremental_bank(batches, class_index, old_states, relation_graph=graph)
-        labels = bank["labels"]
-        sources = torch.as_tensor(triggering_sources, device=labels.device, dtype=bank["source_ids"].dtype)
-        multi_shot = bank["classes"][bank["novel_support_count"] > 1]
-        rows = (torch.isin(bank["source_ids"], sources) & torch.isin(labels, multi_shot)).nonzero().flatten()
-        if not len(rows):
-            return None
-        targets = self._targets_to_columns(labels[rows], {"class_ids": bank["global_ids"]})
-        logits = self._leave_one_source_out_logits(bank["features"][rows], targets, rows, bank, scale)
-        correct = logits.gather(1, targets[:, None]).squeeze(1)
-        strongest_rival = logits.scatter(1, targets[:, None], -torch.inf).max(dim=1).values
-        return float((correct - strongest_rival).mean())
 
     def _train_reused_router(self, block_idx, reference_features):
         """Reuse an adequate deployed expert pool without mutating historical parameters."""
@@ -3750,8 +3686,6 @@ class Runner:
         ref_map = None
         support_batches = None
         relation_graph = None
-        use_relation = self._uses_semantic_relation_transfer()
-        hard_admission = bool(_cfg_value(self._visual_moe_cfg(), "FEATURE_SPACE_HARD_ADMISSION", True))
         for layer_position, block_idx in enumerate(block_order):
             # Reused blocks do not change downstream inputs. Invalidate all
             # deeper decisions as soon as a new expert becomes active.
@@ -3840,22 +3774,6 @@ class Runner:
             route_anchor_points, historical_route_targets = adapter.snapshot_route_anchor_targets(
                 historical_anchor_sets["route_mean"], historical_anchor_sets["route_var"]
             )
-            self.model.eval()
-            if support_batches is None:
-                support_batches = (self.model_without_dp.cache_support_prefixes(extract_loader)
-                                   if use_relation else extract_loader)
-                if use_relation and old_states[0].get("base_metric") is not None:
-                    prompt, _ = self.model_without_dp.inference_text_feature(
-                        current_class_name, self.model_without_dp.template, int(class_index[0]))
-                    text = torch.cat([state["text_features"].to(self.device) for state in old_states] + [prompt])
-                    relation_graph = semantic_relation_graph(text)
-            support_margin, previous_margin = None, None
-            if hard_admission and relation_graph is not None:
-                def support_margin():
-                    return self._triggered_support_margin(support_batches, class_index, old_states, relation_graph,
-                                                          decision.triggering_source_ids, scale)
-
-                previous_margin = support_margin()
             expert_id = self.model_without_dp.add_expert(
                 block_idx, task_id, anchor_expert_id=anchor_id
             )
@@ -3982,14 +3900,21 @@ class Runner:
             }
 
             history["prototype_refresh_policy"] = (
-                "rebuild_leave_one_source_out_bank_before_every_optimizer_update" if relation_graph is not None
-                else "rebuild_source_exclusive_support_bank_before_every_optimizer_update"
+                "rebuild_source_exclusive_support_bank_before_every_optimizer_update"
             )
             history["prototype_feature_mode"] = "deterministic_eval_with_query_gradients"
             history["prototype_refreshes_per_epoch"] = []
             history["prototype_encoder_steps_per_epoch"] = []
             optimizer_update_step = 0
             self.model.eval()
+            if support_batches is None:
+                support_batches = (self.model_without_dp.cache_support_prefixes(extract_loader)
+                                   if self._uses_semantic_relation_transfer() else extract_loader)
+                if self._uses_semantic_relation_transfer() and old_states[0].get("base_metric") is not None:
+                    prompt, _ = self.model_without_dp.inference_text_feature(
+                        current_class_name, self.model_without_dp.template, int(class_index[0]))
+                    text = torch.cat([state["text_features"].to(self.device) for state in old_states] + [prompt])
+                    relation_graph = semantic_relation_graph(text)
 
             for epoch in range(epochs):
                 # Prototype-based classification requires a deterministic
@@ -4157,12 +4082,12 @@ class Runner:
             adapter.freeze_all()
             self._assert_moe_frozen(f"after sequential block {block_idx}")
             training[block_idx] = history
+            hard_admission = bool(_cfg_value(self._visual_moe_cfg(), "FEATURE_SPACE_HARD_ADMISSION", True))
             if not all(torch.isfinite(param).all() for param in expert_parameters + router_parameters):
                 raise FloatingPointError(f"Block {block_idx} incremental parameters are non-finite.")
             if hard_admission and bool(_cfg_value(self._pcdmoe(), "ROBUST_RD", False)):
                 admission = self._admit_incremental_expert(
                     block_idx, adapter, old_states, entry_features=historical_entry_features,
-                    support_margin=support_margin, previous_margin=previous_margin,
                 )
                 history["admission"] = admission
                 decisions[-1]["admission"] = admission
