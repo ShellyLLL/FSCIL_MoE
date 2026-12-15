@@ -96,8 +96,17 @@ def _episode_logits(tail, parameters, prefix, support_prefix, base_bank, class_i
     current = dict(tail.named_parameters())
     weights = {name: value.to(current[name].dtype) for name, value in parameters.items()}
     if prefix is support_prefix:
-        features = F.normalize(functional_call(tail, weights, (prefix,)).float(), dim=-1)
+        # Share the canonical forward between the differentiable query and
+        # the detached Support. Only the additional views need another pass.
+        canonical = prefix[:, 0] if prefix.ndim == 4 else prefix
+        raw = functional_call(tail, weights, (canonical,)).float()
+        features = F.normalize(raw, dim=-1)
         support = features.detach()
+        if prefix.ndim == 4:
+            with torch.no_grad():
+                views = [raw.detach()] + [functional_call(tail, weights, (view,))
+                                     for view in prefix[:, 1:].unbind(1)]
+                support = F.normalize(pool_source_views(torch.stack(views, dim=1)), dim=-1)
     else:
         with torch.no_grad():
             support = F.normalize(functional_call(tail, weights, (support_prefix,)).float(), dim=-1)
@@ -147,7 +156,7 @@ def fit_expert_template(visual, block_id, adapter, support, query, bank, *,
                 weights = F.softmax(similarity.gather(1, neighbors) / temperature, dim=1)
                 prior = F.normalize((weights[..., None] * visual_prior[candidates[neighbors]]).sum(1), dim=-1)
             support_rows = torch.randperm(support.size(1), generator=generator)[:shot]
-            selected_support = support[indices.cpu()][:, support_rows].flatten(0, 1).to(bank.device)
+            selected_support = support[indices.cpu()[:, None], support_rows].flatten(0, 1).to(bank.device)
             query_row = int(torch.randint(query.size(1), (1,), generator=generator))
             selected_query = query[indices.cpu(), query_row].to(bank.device)
             fast = {name: value.detach().clone().requires_grad_(True) for name, value in template.items()}
@@ -155,15 +164,13 @@ def fit_expert_template(visual, block_id, adapter, support, query, bank, *,
             for _ in range(inner_steps):
                 # Deployment classifies one query view against complete pooled
                 # Support prototypes. Do the same here; only Query needs gradients.
-                inner_query = selected_support[:,0] if selected_support.ndim == 4 else selected_support
-                logits = _episode_logits(tail, fast, inner_query, selected_support, bank, indices, metric, prior, alpha)
+                logits = _episode_logits(tail, fast, selected_support, selected_support,
+                                         bank, indices, metric, prior, alpha)
                 inner_grads = torch.autograd.grad(F.cross_entropy(logits, support_targets), tuple(fast.values()))
                 fast = {
                     name: (value - inner_lr * grad).detach().requires_grad_(True)
                     for (name, value), grad in zip(fast.items(), inner_grads)
                 }
-            logits = _episode_logits(tail, fast, selected_query, selected_support, bank, indices, metric, prior, alpha)
-            objective = F.cross_entropy(logits, indices)
             remaining = torch.ones(bank.size(0), device=bank.device, dtype=torch.bool)
             remaining[indices] = False
             old_ids = remaining.nonzero(as_tuple=False).flatten()
@@ -171,8 +178,15 @@ def fit_expert_template(visual, block_id, adapter, support, query, bank, *,
                 permutation = torch.randperm(old_ids.numel(), generator=generator)[:way].to(old_ids.device)
                 old_ids = old_ids[permutation]
                 old_prefix = query[old_ids.cpu(), query_row].to(bank.device)
-                old_logits = _episode_logits(tail, fast, old_prefix, selected_support, bank, indices, metric, prior, alpha)
-                objective = (objective + old_query_weight * F.cross_entropy(old_logits, old_ids)) / (1 + old_query_weight)
+                selected_query = torch.cat((selected_query, old_prefix))
+            # All outer queries use the same fast weights and Support bank.
+            outer_logits = _episode_logits(tail, fast, selected_query, selected_support,
+                                           bank, indices, metric, prior, alpha)
+            logits = outer_logits[:way]
+            objective = F.cross_entropy(logits, indices)
+            if old_query_weight > 0 and old_ids.numel():
+                old_loss = F.cross_entropy(outer_logits[way:], old_ids)
+                objective = (objective + old_query_weight * old_loss) / (1 + old_query_weight)
             outer_grads = torch.autograd.grad(objective, tuple(fast.values()))
             optimizer.zero_grad(set_to_none=True)
             for value, grad in zip(template.values(), outer_grads):

@@ -288,8 +288,12 @@ class SessionLifecycleTests(unittest.TestCase):
         model.plan_layer_expansion = force_reuse.__get__(model, BiMC)
         support = [make_batch(1, torch.tensor([0.,1.,0.,0.,0.,0.,0.,0.]), 20),
                    make_batch(2, torch.tensor([0.,0.,1.,0.,0.,0.,0.,0.]), 30)]
+        def unused_training_batches():
+            self.fail("A reuse-only Session requested augmented RD fitting data")
+            yield
+
         reuse_result = runner.train_incremental_task(
-            1, support, support, [1,2], ["novel_a", "novel_b"], [base_state],
+            1, unused_training_batches(), support, [1,2], ["novel_a", "novel_b"], [base_state],
         )
         self.assertEqual(len(reuse_result["expanded"]), 0)
         self.assertEqual(len(reuse_result["reused"]), 2)
@@ -308,11 +312,24 @@ class SessionLifecycleTests(unittest.TestCase):
                 self.assertTrue(all(not parameter.requires_grad for parameter in previous.parameters()))
                 sequential_checks.append("block0_trained_and_frozen_before_block1_decision")
             count = int(feature_map[int(block_idx)]["cls_in"].size(0))
-            return LayerExpansionDecision(int(block_idx), True, 2.0, 1.0, 0, count)
+            return LayerExpansionDecision(
+                int(block_idx), True, 2.0, 1.0, 0, count,
+                class_diagnostics={1: {"median_best_z": 2.0}, 2: {"median_best_z": 0.5}},
+                session_score=2.0)
         model.plan_layer_expansion = force_expand.__get__(model, BiMC)
 
         cfg.TRAINER.BiMC.PCDMOE.ROBUST_RD = True
-        cfg.TRAINER.BiMC.PCDMOE.ACTIVATION_WEIGHT = 0.0
+        cfg.TRAINER.BiMC.PCDMOE.ACTIVATION_WEIGHT = 0.05
+        cfg.TRAINER.BiMC.PCDMOE.ACTIVATION_TARGET_MASS = 0.1
+        train_descriptor = runner._train_descriptor
+
+        def check_rd_phase(adapter, expert_id, *args, **kwargs):
+            self.assertFalse(any(p.requires_grad for p in adapter.experts.parameters()))
+            self.assertFalse(any(p.requires_grad for p in adapter.router.parameters()))
+            return train_descriptor(adapter, expert_id, *args, **kwargs)
+
+        runner._train_descriptor = check_rd_phase
+        historical = {name: p.detach().clone() for name, p in model.named_parameters()}
         moe.FEATURE_SPACE_HARD_ADMISSION = False
         runner.data_manager = SimpleNamespace(get_base_source_dataloader=lambda: None)
         runner._base_reference_feature_diagnostics = lambda _: {
@@ -340,6 +357,9 @@ class SessionLifecycleTests(unittest.TestCase):
         torch.testing.assert_close(base_state["image_proto"], original_base_prototype, rtol=0, atol=0)
         self.assertNotIn("refreshed_old_states", result)
         check_graph(result, [base_state], [1, 2], [novel_a, novel_b])
+        for name, parameter in model.named_parameters():
+            if name in historical:
+                torch.testing.assert_close(parameter, historical[name], rtol=0, atol=0)
         self.assertTrue(all(
             item["expert_anchor_id"] == item["descriptor_anchor_id"]
             for item in result["expanded"]
@@ -352,6 +372,9 @@ class SessionLifecycleTests(unittest.TestCase):
             self.assertEqual(weights.shape, (1, 3))
             self.assertGreater(weights[0, 2].item(), 0.0)
         for history in result["training"].values():
+            activation = history["triggered_class_activation"]
+            self.assertEqual(activation["classes"], [1])
+            self.assertGreater(activation["mean_after"], activation["mean_before"])
             self.assertEqual(history["classification_samples_per_epoch"], [16,16])
             self.assertEqual(len(history["l2sp_loss"]), 2)
             self.assertEqual(len(history["ce_loss"]), 2)
@@ -373,6 +396,7 @@ class SessionLifecycleTests(unittest.TestCase):
 
         # A second Session must detect and migrate from the already deployed
         # incremental generation, not assume that all anchors are Base experts.
+        cfg.TRAINER.BiMC.PCDMOE.ACTIVATION_WEIGHT = 0.0
         def expand_from_generation_two(_self, block_idx, feature_map, class_ids):
             count = int(feature_map[int(block_idx)]["cls_in"].size(0))
             return LayerExpansionDecision(int(block_idx), True, 2.5, 1.0, 2, count)

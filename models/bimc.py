@@ -13,6 +13,13 @@ SESSION_EXPANSION_Z_THRESHOLD = 1.0
 
 
 @dataclass
+class SupportPrefixBatch:
+    views: tuple
+    labels: torch.Tensor
+    source_ids: torch.Tensor
+
+
+@dataclass
 class LayerExpansionDecision:
     """Session-level decision derived from individual support-sample novelty signals."""
     block_idx: int
@@ -24,6 +31,7 @@ class LayerExpansionDecision:
     triggered_sample_count: int = 0
     class_diagnostics: dict = None
     triggering_source_ids: tuple = ()
+    session_score: float = None
 
 
 
@@ -167,12 +175,8 @@ class BiMC(nn.Module):
             if hasattr(self.cfg.TRAINER.BiMC, 'VISUAL_MOE') and self.cfg.TRAINER.BiMC.VISUAL_MOE.ENABLE:
                 for block in self.clip_model.visual.transformer.resblocks:
                     if hasattr(block, 'moe_adapter') and block.moe_adapter is not None:
-                        block.moe_adapter.train()
-                        if not any(
-                            param.requires_grad
-                            for param in block.moe_adapter.router.parameters()
-                        ):
-                            block.moe_adapter.router.eval()
+                        adapter = block.moe_adapter
+                        adapter.train(any(param.requires_grad for param in adapter.parameters()))
         return self
 
     @torch.no_grad()
@@ -280,6 +284,23 @@ class BiMC(nn.Module):
         return result
 
     @torch.no_grad()
+    def cache_support_prefixes(self, loader):
+        """Cache only the frozen ViT prefix of deterministic incremental Support views."""
+        if self.training:
+            raise RuntimeError("Support prefix extraction requires evaluation mode.")
+        batches = []
+        for batch in loader:
+            images, labels = self.parse_batch(batch)
+            sources = batch.get("source_ids", batch.get("source_id", batch.get("index")))
+            if sources is None:
+                raise ValueError("Cached Support requires stable source identities.")
+            views = [self.extract_reference_prefix_tokens(images)]
+            if self._prototype_view_count() == 2:
+                views.append(self.extract_reference_prefix_tokens(images.flip(-1)))
+            batches.append(SupportPrefixBatch(tuple(views), labels.cpu(), torch.as_tensor(sources).cpu()))
+        return batches
+
+    @torch.no_grad()
     def build_support_prototypes(self, loader, class_index=None):
         """Collect deterministic full-Support prototypes and source identities."""
         features, labels, source_ids = [], [], []
@@ -288,19 +309,20 @@ class BiMC(nn.Module):
         self.eval()
         try:
             for batch in loader:
-                images, y = self.parse_batch(batch)
-                raw = batch.get("source_ids", batch.get("source_id", batch.get("index"))) if isinstance(batch, dict) else None
-                sid = torch.arange(next_id, next_id + y.numel()) if raw is None else torch.as_tensor(raw).reshape(-1)
+                if isinstance(batch, SupportPrefixBatch):
+                    y, sid = batch.labels, batch.source_ids.reshape(-1)
+                    views = [self.extract_img_feature_from_reference_prefix(tokens) for tokens in batch.views]
+                else:
+                    images, y = self.parse_batch(batch)
+                    raw = batch.get("source_ids", batch.get("source_id", batch.get("index"))) if isinstance(batch, dict) else None
+                    sid = torch.arange(next_id, next_id + y.numel()) if raw is None else torch.as_tensor(raw).reshape(-1)
+                    views = [self.clip_model.encode_image(images)]
+                    if self._prototype_view_count() == 2:
+                        views.append(self.clip_model.encode_image(images.flip(-1)))
                 if sid.numel() != y.numel():
                     raise ValueError("support source ids must align with labels.")
                 next_id += y.numel()
-                adapted = self.clip_model.encode_image(images)
-                views = self._prototype_view_count()
-                if views == 2:
-                    mirrored = self.clip_model.encode_image(images.flip(-1))
-                    adapted = pool_source_views(torch.stack((adapted,mirrored),dim=1))
-                elif views != 1:
-                    raise ValueError("PROTOTYPE_VIEWS must be 1 or 2.")
+                adapted = views[0] if len(views) == 1 else pool_source_views(torch.stack(views, dim=1))
                 features.append(F.normalize(adapted, dim=-1).detach().cpu())
                 labels.append(y.detach().cpu())
                 source_ids.append(sid.detach().cpu())
@@ -335,7 +357,7 @@ class BiMC(nn.Module):
 
     @torch.no_grad()
     def plan_layer_expansion(self, block_idx, features, class_index):
-        """Expand when any scanned support sample is outside every historical RD."""
+        """Compare the class-balanced score (or legacy sample maximum) with the fixed threshold."""
         block_idx = int(block_idx)
         if block_idx not in features:
             raise KeyError(f"Block {block_idx} did not produce support features.")
@@ -370,12 +392,14 @@ class BiMC(nn.Module):
                                    "BiMC", None), "PCDMOE", None)
         robust = bool(getattr(settings, "ROBUST_RD", False))
         medians = {}
+        session_score = best_z.max()
         if robust:
             ids = labels.unique(sorted=True)
             scores = class_medians(best_z, labels)
+            session_score = scores.max()
             medians = dict(zip(ids.tolist(), scores.tolist()))
             novel_mask &= torch.isin(labels, ids[scores > threshold])
-        expand = bool(novel_mask.any().item())
+        expand = bool((session_score > threshold).item())
         triggered_count = int(novel_mask.sum().item())
         # The migration anchor is selected over triggering samples only; this
         # selection does not alter the per-sample expansion decision.
@@ -402,10 +426,12 @@ class BiMC(nn.Module):
             support_count=int(values.size(0)), triggered_sample_count=triggered_count,
             class_diagnostics=class_diagnostics,
             triggering_source_ids=tuple(int(source) for source in sources[novel_mask].tolist()),
+            session_score=float(session_score.item()),
         )
         print(
             f"=> [Session-Expansion][B{block_idx}] support_n={decision.support_count} "
-            f"triggered_samples={triggered_count} max_best_z={max_best_z:.6f} "
+            f"triggered_samples={triggered_count} session_score={decision.session_score:.6f} "
+            f"max_best_z={max_best_z:.6f} "
             f"threshold={threshold:.6f} anchor_expert={anchor_expert_id} "
             f"decision={'EXPAND' if expand else 'REUSE'}"
         )

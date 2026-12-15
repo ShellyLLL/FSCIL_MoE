@@ -143,6 +143,25 @@ class FakeCheckpointDataManager:
 
 
 class UnifiedDynamicMoETests(unittest.TestCase):
+    def test_new_router_initialization_is_bounded_on_historical_anchors(self):
+        adapter = ready_adapter()
+        adapter.add_expert(session_id=1, anchor_expert_id=0, gate_bias_init=-4)
+        adapter.freeze_all()
+        historical = torch.eye(8)[:3]
+        triggered = torch.ones(4, 8)
+        old_logits, old_weights = adapter.routing_outputs(historical)
+        before = adapter.routing_outputs(triggered)[1][:, -1]
+        adapter.initialize_new_router(triggered, historical, 0.1)
+        logits, weights = adapter.routing_outputs(historical)
+        self.assertTrue(torch.equal(logits[:, :-1], old_logits[:, :-1]))
+        self.assertTrue((weights[:, -1] <= old_weights[:, -1] + 1e-7).all())
+        after = adapter.routing_outputs(triggered)[1][:, -1]
+        self.assertTrue((after > before).all())
+        torch.testing.assert_close(after, torch.full_like(after, 0.1))
+        adapter.initialize_new_router(historical, historical, 0.1)
+        self.assertTrue(torch.equal(adapter.routing_outputs(historical)[0], logits))
+        self.assertFalse(any(p.requires_grad for p in adapter.parameters()))
+
     def test_single_sample_triggers_session_expansion(self):
         a=ready_adapter(); a.set_expansion_threshold(1.)
         scores=torch.tensor([[.2,1.4],[.4,1.6],[1.2,1.3],[.8,2.]])
@@ -303,7 +322,12 @@ class UnifiedDynamicMoETests(unittest.TestCase):
         images=torch.randn(3,3,8,8)
 
         single=vit(images)
+        prefix_calls = []
+        hook = vit.transformer.resblocks[0].attn.register_forward_hook(
+            lambda *args: prefix_calls.append(1))
         dual,reference=vit(images,return_reference=True)
+        hook.remove()
+        self.assertEqual(len(prefix_calls), 1)
         torch.testing.assert_close(single,dual,rtol=1e-5,atol=1e-6)
         torch.testing.assert_close(reference,frozen_reference(images),rtol=1e-5,atol=1e-6)
 
@@ -323,6 +347,33 @@ class UnifiedDynamicMoETests(unittest.TestCase):
         torch.testing.assert_close(single,replay_with_aux,rtol=1e-5,atol=1e-6)
         self.assertEqual(len(replay_aux),1)
         self.assertIsNone(replay_aux[0]["reference_cls_in"])
+
+    def test_cached_support_replays_latest_experts_for_both_views(self):
+        torch.manual_seed(25)
+        vit = VisionTransformer(8, 4, 8, 3, 2, 6)
+        adapter = ready_adapter()
+        vit.transformer.resblocks[1].moe_adapter = adapter
+        vit.requires_grad_(False)
+        model = make_bimc(adapter)
+        model.clip_model.visual = vit
+        model.clip_model.encode_image = vit.forward
+        model.clip_model.extract_reference_prefix_tokens = vit.reference_prefix_tokens
+        model.clip_model.extract_img_feature_from_reference_prefix = vit.forward_from_reference_prefix
+        model.eval()
+        loader = [{"image": torch.randn(4, 3, 8, 8), "label": torch.tensor([3, 7, 3, 7]),
+                   "source_id": torch.tensor([11, 12, 13, 14])}]
+        for views in (1, 2):
+            with self.subTest(views=views):
+                model._prototype_view_count = lambda: views
+                cached = model.cache_support_prefixes(loader)
+                before = model.build_support_prototypes(cached, [7, 3])
+                with torch.no_grad():
+                    adapter.experts[-1].c_proj.bias[0].add_(1.)
+                after = model.build_support_prototypes(cached, [7, 3])
+                direct = model.build_support_prototypes(loader, [7, 3])
+                self.assertFalse(torch.allclose(before["features"], after["features"]))
+                for key in direct:
+                    torch.testing.assert_close(after[key], direct[key])
 
     def test_pretrained_clip_parameters_outside_visual_moe_are_always_frozen(self):
         adapter=ready_adapter()
@@ -1101,6 +1152,15 @@ class UnifiedDynamicMoETests(unittest.TestCase):
         a=ready_adapter(); a.add_expert(session_id=1,anchor_expert_id=0,descriptor_residual_rank=2)
         a.train()
         self.assertFalse(a.experts[0].training); self.assertTrue(a.experts[-1].training)
+        self.assertFalse(a.router.columns[0].training)
+        self.assertTrue(a.router.columns[-1].training)
+        a.freeze_all()
+        model = make_bimc(a)
+        model.cfg = SimpleNamespace(TRAINER=SimpleNamespace(BiMC=SimpleNamespace(
+            VISUAL_MOE=SimpleNamespace(ENABLE=True))))
+        model.train()
+        self.assertFalse(a.training)
+        self.assertFalse(any(p.requires_grad for p in a.parameters()))
 
     def test_base_reference_threshold_split_is_disjoint(self):
         labels=torch.tensor([0]*4+[1]*4); sources=torch.tensor([10,11,12,13,20,21,22,23])

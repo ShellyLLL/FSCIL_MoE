@@ -452,6 +452,8 @@ class VisualMoEAdapter(nn.Module):
             for descriptor in self.descriptors:
                 descriptor.train(any(parameter.requires_grad for parameter in descriptor.parameters()))
             self.router.train(any(parameter.requires_grad for parameter in self.router.parameters()))
+            for column in self.router.columns:
+                column.train(any(parameter.requires_grad for parameter in column.parameters()))
         return self
 
     @torch.no_grad()
@@ -534,6 +536,27 @@ class VisualMoEAdapter(nn.Module):
             raise IndexError(f"Expert id {expert_id} is outside the deployed expert pool.")
         _, weights = self.routing_outputs(route_features)
         return weights[:, expert_id]
+
+    @torch.no_grad()
+    def initialize_new_router(self, triggered, historical, target_mass):
+        """Raise the new column's log odds on separated Support, bounded by old anchors."""
+        if self.num_experts <= self.base_expert_count or not 0 < target_mass < 1:
+            raise ValueError("Router initialization requires a new expert and a target in (0, 1).")
+        logits, _ = self.routing_outputs(triggered)
+        log_odds = logits[:, -1].float() - logits[:, :-1].float().logsumexp(dim=1)
+        deficit = (np.log(target_mass / (1 - target_mass)) - log_odds.mean()).clamp_min(0)
+        # A shift proportional to (x @ direction - boundary) is non-positive
+        # at every historical anchor. Skip it when the means cannot separate.
+        direction = F.normalize(triggered.mean(0) - historical.mean(0), dim=0)
+        boundary = (historical @ direction).max()
+        gap = (triggered @ direction).mean() - boundary
+        if gap <= 0 or deficit <= 0:
+            return
+        # Bound the slope for almost overlapping layer-normalized inputs.
+        slope = deficit / gap.clamp_min(1.0)
+        column = self.router.columns[-1]
+        column.weight.add_(slope * direction)
+        column.bias.sub_(slope * boundary)
 
     @staticmethod
     def _anchor_points(mean, variance):
@@ -1123,11 +1146,18 @@ class VisionTransformer(nn.Module):
         if has_moe:
             adapted_x = x.permute(1, 0, 2)
             reference_x = adapted_x.detach()
+            first_adapter = self.first_moe_block()
             moe_aux_list, adapted_outputs, reference_outputs = [], [], []
-            for block in self.transformer.resblocks:
-                adapted_x, reference_x, aux = block.forward_dual(
-                    adapted_x, reference_x, return_moe_aux=return_moe_aux
-                )
+            for index, block in enumerate(self.transformer.resblocks):
+                # Both streams are identical up to the first residual adapter.
+                # Sharing this pass also keeps gradients on the adapted path.
+                if index < first_adapter:
+                    adapted_x, aux = block(adapted_x, return_moe_aux=return_moe_aux)
+                    reference_x = adapted_x.detach()
+                else:
+                    adapted_x, reference_x, aux = block.forward_dual(
+                        adapted_x, reference_x, return_moe_aux=return_moe_aux
+                    )
                 if aux is not None:
                     moe_aux_list.append(aux)
                 if all_layer_outputs:

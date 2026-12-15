@@ -69,6 +69,8 @@ class PCDMoETests(unittest.TestCase):
                     "source_ids": torch.arange(len(scores))}
             result = BiMC.plan_layer_expansion(owner, 0, {0: item}, [0])
             self.assertEqual(result.expand, expected)
+            self.assertEqual(result.session_score, float(values.quantile(.5)))
+            self.assertEqual(result.max_best_z, 4.)
             if expected:
                 self.assertEqual(result.triggering_source_ids,
                                  tuple(i for i, score in enumerate(scores) if score > 2))
@@ -244,6 +246,52 @@ class ActivationTests(unittest.TestCase):
 
 
 class RDCalibrationTests(unittest.TestCase):
+    def test_base_resume_scores_only_original_threshold_sources(self):
+        from engine.engine import Runner
+
+        runner = Runner.__new__(Runner)
+        runner.device = "cpu"
+        ids = torch.arange(8)
+        labels = ids // 4
+        runner.base_reference_source_ids = ids.tolist()
+        runner.data_manager = SimpleNamespace(get_base_source_dataloader=lambda sources: sources)
+        calibration, validation = runner._split_base_rd_reference_rows(labels, ids, ids >= 0)
+        scores = torch.stack((ids.float(), ids.float() + 1), dim=1)
+        scores[calibration] = 100
+        rows = {"source_ids": ids, "labels": labels, "expert_in": scores}
+        runner.model_without_dp = SimpleNamespace(collect_blockwise_cls_features=lambda loader: {8: rows})
+        thresholds = []
+        adapter = SimpleNamespace(descriptor_scores=lambda x, require_ready: x,
+                                  set_expansion_threshold=thresholds.append)
+        runner._moe_adapters = lambda: [(8, adapter)]
+        runner._restore_base_thresholds()
+        self.assertEqual(thresholds, [float(ids[validation].max())])
+        rows["source_ids"] = ids.flip(0)
+        with self.assertRaisesRegex(ValueError, "ordered reference"):
+            runner._restore_base_thresholds()
+
+    def test_pcmoe_profiles_keep_base_holdout_thresholds_without_fold_data(self):
+        from engine.engine import Runner
+        from main import setup_cfg
+
+        for dataset, trainer in (("cub200", "pcdmoe"), ("cub200", "pcdmoe_cub200_5shot"),
+                                 ("cifar100", "pcdmoe_cifar100"), ("miniimagenet", "pcdmoe_miniimagenet")):
+            with self.subTest(trainer=trainer):
+                runner = Runner.__new__(Runner)
+                runner.cfg = setup_cfg(f"configs/datasets/{dataset}.yaml", f"configs/trainers/{trainer}.yaml")
+                runner._moe_adapters = lambda: [(8, SimpleNamespace(get_expansion_threshold=lambda: 1.75))]
+                policy = runner._expansion_policy()
+                self.assertEqual(policy["session_statistic"], "max_class_median_min_historical_rd_z")
+                self.assertEqual(policy["expert_initialization"], "base_fomaml_layer_template")
+                self.assertEqual(policy["rd_validation"], "source_exclusive_base_reference_max")
+                report = runner._base_pcdmoe_thresholds(None, None, None)
+                self.assertEqual(report["thresholds"], {8: 1.75})
+                self.assertEqual(report["fold_calibration"], "disabled")
+                runner.cfg.defrost()
+                runner.cfg.TRAINER.BiMC.PCDMOE.RD_CALIBRATION_FOLDS = 3
+                with self.assertRaisesRegex(ValueError, "RD_CALIBRATION_FOLDS"):
+                    runner._expansion_policy()
+
     def test_class_holdout_fits_only_temporary_descriptors(self):
         from engine.engine import Runner
 
