@@ -430,23 +430,26 @@ class Runner:
             policy["class_heldout_recipe"] = recipe
         if self._uses_semantic_relation_transfer():
             self._validate_semantic_relation_config()
-            policy["base_prototype"] = "base_training_visual_mean"
+            policy["base_prototype"] = "full_base_training_visual_mean"
             if option.ROBUST_RD and option.ACTIVATION_WEIGHT > 0:
                 policy["router_initialization"] = "triggered_class_log_odds_with_historical_anchor_bound"
-            policy["base_lifecycle"] = "base_moe_then_rd_holdout_then_relation_fit_then_meta"
+            policy["base_lifecycle"] = "base_moe_then_rd_holdout_then_meta_then_full_base_classifier"
             policy["prototype_calibration"] = "semantic_graph_over_seen_visual_centers"
             policy["semantic_alpha_selection"] = "none"
             if option.ROBUST_RD:
-                policy["rd_validation"] = "source_exclusive_base_class_medians"
-                policy["threshold_calibration"] = "base_class_median_quantile_adjusted_for_way"
+                policy["rd_validation"] = "source_exclusive_base_support_class_medians"
+                policy["threshold_calibration"] = "base_class_novelty_quantile"
+                policy["session_statistic"] = "max_class_min_historical_rd_median_z"
             policy["semantic_relation_transfer"] = {
-                "version": 2,
+                "version": 3,
                 "base_semantic_ce_weight": option.BASE_SEMANTIC_CE_WEIGHT,
                 "base_visual_geometry_weight": option.BASE_VISUAL_GEOMETRY_WEIGHT,
                 "epochs": option.RELATION_EPOCHS,
                 "lr": option.RELATION_LR,
                 "batch_size": self.cfg.DATALOADER.TRAIN.BATCH_SIZE_BASE,
                 "prototype_views": option.PROTOTYPE_VIEWS,
+                "metric": "within_class_shrinkage_whitening",
+                "expert_admission": bool(_cfg_value(moe, "FEATURE_SPACE_HARD_ADMISSION", False)),
             }
         return policy
 
@@ -814,19 +817,28 @@ class Runner:
             if checkpoint_policy == configured_policy and changes:
                 print(f"=> [Resume-Loss-Override] Session={completed_session + 1} "
                       + ", ".join(changes), flush=True)
-        # Version 1 learned a replacement matrix. Only a completed Base can
+        # Older versions used a different classifier and novelty statistic. Only a completed Base can
         # be refitted before any expansion or cross-session evaluation.
         refit_base = False
         saved_relation = checkpoint_policy.get("semantic_relation_transfer") if isinstance(checkpoint_policy, dict) else None
         if (self._uses_semantic_relation_transfer() and isinstance(saved_relation, dict)
-                and saved_relation.get("version") == 1):
+                and saved_relation.get("version") in (1, 2)):
             if completed_session != 0:
                 raise ValueError("Use the original session_00.pth to refit the visual relation transform.")
             legacy = copy.deepcopy(configured_policy)
-            legacy["semantic_relation_transfer"]["version"] = 1
+            legacy["semantic_relation_transfer"]["version"] = saved_relation["version"]
+            legacy["semantic_relation_transfer"].pop("metric")
+            legacy["semantic_relation_transfer"].pop("expert_admission")
+            legacy["base_prototype"] = "base_training_visual_mean"
+            legacy["base_lifecycle"] = "base_moe_then_rd_holdout_then_relation_fit_then_meta"
             if legacy.get("pcdmoe", {}).get("ROBUST_RD"):
-                legacy["rd_validation"] = "source_exclusive_base_reference_max"
-                legacy["threshold_calibration"] = "base_source_exclusive_reference_holdout_max_of_per_sample_min_rd_z_per_layer"
+                legacy["session_statistic"] = "max_class_median_min_historical_rd_z"
+                if saved_relation["version"] == 2:
+                    legacy["rd_validation"] = "source_exclusive_base_class_medians"
+                    legacy["threshold_calibration"] = "base_class_median_quantile_adjusted_for_way"
+                else:
+                    legacy["rd_validation"] = "source_exclusive_base_reference_max"
+                    legacy["threshold_calibration"] = "base_source_exclusive_reference_holdout_max_of_per_sample_min_rd_z_per_layer"
                 if checkpoint_policy.get("threshold_calibration") == "class_heldout_quantile_under_false_trigger_budget":
                     legacy.pop("router_initialization", None)
                     legacy["base_lifecycle"] = "visual_mean_then_relation_fit_then_rd_then_meta"
@@ -1079,6 +1091,8 @@ class Runner:
                             or not weight.is_floating_point() or not torch.isfinite(weight).all()
                             or calibrated_alpha != 0.0):
                         raise ValueError("Checkpoint Base visual relation transform is invalid.")
+                    if not refit_base and state.get("base_bank_refinement", {}).get("family") != "shared_visual":
+                        raise ValueError("Checkpoint relation classifier is missing its shared visual metric.")
             elif session_index == 0 and state.get("prototype_calibration") == "bimc":
                 if not self._uses_bilevel_calibration():
                     raise ValueError("A BiMC Base checkpoint requires BILEVEL_CALIBRATION.")
@@ -1186,6 +1200,8 @@ class Runner:
             )
             support_count = torch.as_tensor(state["support_count"], dtype=torch.long).reshape(-1)
             prototype_source_to_class = dict(state_source_to_class)
+            if session_index == 0 and relation_state and not refit_base:
+                prototype_source_to_class = base_source_to_class
             if session_index == 0 and bool(_cfg_value(settings, "PURE_VISUAL_BANK", False)):
                 for source_id in stored_semantic_split["support_source_ids"]:
                     prototype_source_to_class[int(source_id)] = base_source_to_class[int(source_id)]
@@ -1744,40 +1760,24 @@ class Runner:
     @torch.no_grad()
     def _set_base_threshold(self, block_idx, adapter, threshold_values, labels):
         validation_z = adapter.descriptor_scores(threshold_values, require_ready=True).float()
-        best = validation_z.min(dim=1).values
-        if best.numel() == 0 or not torch.isfinite(best).all():
+        if not validation_z.numel() or not torch.isfinite(validation_z).all():
             raise FloatingPointError(f"Block {block_idx} Base threshold validation produced invalid scores.")
+        best = validation_z.min(dim=1).values
         threshold = float(best.max())
         settings = self._pcdmoe()
         if self._uses_semantic_relation_transfer() and _cfg_value(settings, "ROBUST_RD", False):
-            # The deployment statistic is the maximum of K class medians.
-            # Under independent classes its CDF is F(t)^K. Estimate F from
-            # the actual holdout classes without sampling pseudo-sessions.
-            way = int(self.cfg.DATASET.NUM_INC_CLS)
-            if way < 1 or not 0 < settings.RD_QUANTILE < 1:
-                raise ValueError("RD calibration requires positive way and RD_QUANTILE in (0, 1).")
-            q = float(settings.RD_QUANTILE) ** (1.0 / way)
-            medians = class_medians(best, labels.to(best.device))
-            threshold = float(medians.quantile(q))
-            print(f"=> [RD-Reference][B{block_idx}] classes={medians.numel()} "
-                  f"median_quantile={q:.6f} sample_max={float(best.max()):.6f}")
+            # Calibrate each candidate class, as at deployment. A separate
+            # admission check protects historical accuracy when a class triggers.
+            q = float(settings.RD_QUANTILE)
+            if not 0 < q < 1:
+                raise ValueError("RD_QUANTILE must lie in (0, 1).")
+            novelty = class_medians(validation_z, labels.to(best.device)).min(dim=1).values
+            threshold = float(novelty.quantile(q))
+            print(f"=> [RD-Reference][B{block_idx}] classes={novelty.numel()} "
+                  f"class_quantile={q:.6f} sample_max={float(best.max()):.6f}")
         adapter.set_expansion_threshold(threshold)
         print(f"=> [AE-Threshold][B{block_idx}] threshold={threshold:.6f} "
               f"validation_sources={threshold_values.size(0)}")
-
-    @torch.no_grad()
-    def _restore_base_thresholds(self):
-        loader = self.data_manager.get_base_source_dataloader(self.base_reference_source_ids)
-        reference = self.model_without_dp.collect_blockwise_cls_features(loader)
-        for block, adapter in self._moe_adapters():
-            rows = reference[block]
-            if rows["source_ids"].tolist() != self.base_reference_source_ids:
-                raise ValueError("Base threshold recovery requires the original ordered reference sources.")
-            _, mask = self._split_base_rd_reference_rows(
-                rows["labels"], rows["source_ids"], torch.ones_like(rows["labels"], dtype=torch.bool))
-            self._set_base_threshold(block, adapter, rows["expert_in"][mask].to(self.device).float(),
-                                     rows["labels"][mask])
-        print("=> [Resume] Restored independent Base thresholds using frozen Session 0 RDs.")
 
     def _train_base_descriptors(self, train_loader, extract_loader):
         """Fit Base RDs, calibrate error statistics, then fix each layer's novelty threshold."""
@@ -1983,6 +1983,12 @@ class Runner:
             metric = None
             global_prototypes = self._bilevel_global_prototypes(
                 global_class_ids, centers, prompt, desc, len(base_visual), base_visual)
+        elif self._uses_semantic_relation_transfer() and metric is not None:
+            text = torch.cat([state["text_features"].to(self.device) for state in historical_states])
+            weight = historical_states[0]["visual_relation_weight"].to(self.device)
+            centers = transfer_visual_prototypes(
+                torch.cat(global_prototype_parts), semantic_relation_graph(text), weight, metric)
+            global_prototypes = metric_unit(centers, metric)
         else:
             global_prototypes = metric_unit(torch.cat(global_prototype_parts), metric)
 
@@ -2800,7 +2806,8 @@ class Runner:
         visual = merged["image_proto"]
         graph = semantic_relation_graph(merged["text_features"])
         weight = states[0]["visual_relation_weight"].to(device=visual.device, dtype=torch.float32)
-        bank = transfer_visual_prototypes(visual, graph, weight)
+        metric = merged.get("base_metric")
+        bank = transfer_visual_prototypes(visual, graph, weight, metric)
         raw = F.normalize(visual.float(), dim=-1)
         projected = F.normalize(bank, dim=-1)
         if not torch.isfinite(projected).all() or (projected.norm(dim=1) < 0.99).any():
@@ -2810,13 +2817,16 @@ class Runner:
             "raw_pair_cos": float((raw @ raw.T)[pairs].mean()) if len(ids) > 1 else None,
             "graph_pair_cos": float((projected @ projected.T)[pairs].mean()) if len(ids) > 1 else None,
             "min_raw_graph_cos": float((raw * projected).sum(1).min()),
+            "min_metric_graph_cos": float((metric_unit(raw, metric) * metric_unit(bank, metric)).sum(1).min()),
         }
         print(f"=> [Semantic-Relation] classes={ids.numel()} {json.dumps(geometry)}", flush=True)
         return {"class_ids": ids, "image_proto": bank, "prototype_calibration": "semantic_relation_transfer",
-                "diagnostic_raw_centers": raw, "relation_geometry": geometry}
+                "base_metric": metric, "diagnostic_raw_centers": raw,
+                "prototype_views": int(_cfg_value(self._pcdmoe(), "PROTOTYPE_VIEWS", 1)),
+                "relation_geometry": geometry}
 
     def _build_incremental_bank(self, loader, class_index, old_states, semantic_proto=None, *,
-                                bilevel_context=None):
+                                bilevel_context=None, relation_graph=None):
         """Build one calibrated prototype per class using its complete Support."""
         if not old_states:
             raise ValueError("Incremental classification requires a Base classifier.")
@@ -2857,10 +2867,15 @@ class Runner:
         ids = torch.cat((old_ids, classes))
         if ids.unique().numel() != ids.numel():
             raise ValueError("Global prototype bank contains duplicate class IDs.")
+        global_full = torch.cat((old_visual, novel))
+        if relation_graph is not None:
+            weight = old_states[0]["visual_relation_weight"].to(self.device)
+            global_full = transfer_visual_prototypes(global_full, relation_graph, weight, old_states[0]["base_metric"])
+            novel = global_full[len(old_ids):]
         return {"classes": classes, "features": cache["features"].to(self.device),
                 "labels": cache["labels"].to(self.device), "source_ids": cache["source_ids"].to(self.device),
                 "novel_full": novel, "novel_full_raw": raw, "novel_support_count": counts,
-                "semantic_calibration_full": calibration, "global_full": torch.cat((old_visual, novel)),
+                "semantic_calibration_full": calibration, "global_full": global_full,
                 "global_ids": ids, "old_class_count": old_ids.numel(),
                 "base_metric": old_states[0].get("base_metric")}
 
@@ -2913,9 +2928,31 @@ class Runner:
             return {}
         folds = int(settings.RD_CALIBRATION_FOLDS)
         if folds == 0:
+            support_size = None
+            if self._uses_semantic_relation_transfer() and support_loader is not None:
+                # Base Support is outside RD fitting and standardization. A
+                # five-shot threshold uses five actual images per class, just
+                # like the deployed score. Base Query is unused here.
+                reference = self.model_without_dp.collect_blockwise_cls_features(support_loader)
+                support_size = min(int(self.cfg.DATASET.NUM_INC_SHOT),
+                                   int(self.base_semantic_validation_split["support_shot"]))
+                expected_sources = self.base_semantic_validation_split["support_source_ids"]
+                for block, adapter in self._moe_adapters():
+                    rows = reference[block]
+                    labels = rows["labels"]
+                    if rows["source_ids"].tolist() != list(expected_sources):
+                        raise ValueError("RD threshold Support must match the reserved Base source IDs.")
+                    classes, counts = labels.unique(sorted=True, return_counts=True)
+                    expected_classes = sorted(self.base_semantic_validation_split["class_ids"])
+                    if classes.tolist() != expected_classes or (counts < support_size).any():
+                        raise ValueError("RD threshold Support needs the reserved shots for every Base class.")
+                    selected = torch.cat([labels.eq(class_id).nonzero().flatten()[:support_size] for class_id in classes])
+                    self._set_base_threshold(block, adapter, rows["expert_in"][selected].to(self.device).float(),
+                                             labels[selected])
             return {
-                "method": ("source_exclusive_base_class_medians" if self._uses_semantic_relation_transfer()
+                "method": ("source_exclusive_base_support_class_medians" if support_size is not None
                            else "source_exclusive_base_reference_max"),
+                "threshold_shots": support_size,
                 "fold_calibration": "disabled",
                 "thresholds": {block: adapter.get_expansion_threshold()
                                for block, adapter in self._moe_adapters()},
@@ -3060,7 +3097,7 @@ class Runner:
         state["pcdmoe_expert_templates"] = templates
 
     @torch.no_grad()
-    def _refine_base_bank(self, state, extract_loader, support_loader, query_loader):
+    def _refine_base_bank(self, state, extract_loader, support_loader, query_loader, *, fit_templates=False):
         use_bilevel = self._uses_bilevel_calibration()
         use_relation = self._uses_semantic_relation_transfer()
         if not (use_bilevel or use_relation or _cfg_value(self._pcdmoe(), "BASE_BANK_REFINEMENT", False)):
@@ -3070,7 +3107,7 @@ class Runner:
         class_ids = state["class_ids"]
         amp = torch.device(self.device).type == "cuda" and self.cfg.TRAINER.BiMC.PREC == "amp"
 
-        def collect(loader, mirror, canonical=None):
+        def collect(loader, mirror):
             all_features, columns = [], []
             for batch in loader:
                 images, labels = self.parse_batch(batch)
@@ -3078,8 +3115,6 @@ class Runner:
                     original = self.model_without_dp.extract_img_feature(images)
                     mirrored = self.model_without_dp.extract_img_feature(images.flip(-1)) if mirror else None
                 features = F.normalize(original.float(), dim=-1)
-                if canonical is not None:
-                    canonical.append(features)
                 if mirrored is not None:
                     features = F.normalize(features + F.normalize(mirrored.float(), dim=-1), dim=-1)
                 all_features.append(features)
@@ -3088,10 +3123,49 @@ class Runner:
 
         if not class_ids.numel():
             raise ValueError("Base refinement requires a non-empty Base class bank.")
-        if use_bilevel or use_relation:
+        if use_relation:
             mirror = self.model_without_dp._prototype_view_count() == 2
-            canonical = [] if use_relation and mirror else None
-            features, labels = collect(extract_loader, mirror=mirror, canonical=canonical)
+            features, labels = collect(extract_loader, mirror=mirror)
+            if fit_templates:
+                # FOMAML's fixed bank only sees Base-train sources. The two
+                # episode pools join the deployment bank after meta-training.
+                state["image_proto"] = F.normalize(torch.stack([
+                    features[labels == index].mean(0) for index in range(len(class_ids))]), dim=-1)
+                state["base_visual_prior"] = state["image_proto"]
+                state["semantic_calibration_alpha"] = 0.0
+                with torch.enable_grad():
+                    self._base_pcdmoe_templates(state, support_loader, query_loader)
+            if support_loader is not None and query_loader is not None:
+                support, support_labels = collect(support_loader, mirror=mirror)
+                query, query_labels = collect(query_loader, mirror=mirror)
+                features = torch.cat((features, support, query))
+                labels = torch.cat((labels, support_labels, query_labels))
+            centers = F.normalize(torch.stack([features[labels == index].mean(0)
+                                               for index in range(len(class_ids))]), dim=-1)
+            # A single regularized covariance from Base within-class residuals.
+            # Equal shrinkage toward the isotropic covariance keeps the
+            # transform well-conditioned without fitting to test classes.
+            metric = shared_visual_metric(features, labels, power=0.5, ridge=1.0, centering=0.0)
+            settings = self._pcdmoe()
+            with torch.enable_grad():
+                weight = fit_visual_relation_weight(
+                    features, labels, centers, state["text_features"], metric=metric,
+                    epochs=int(settings.RELATION_EPOCHS), lr=float(settings.RELATION_LR),
+                    batch_size=int(self.cfg.DATALOADER.TRAIN.BATCH_SIZE_BASE),
+                    scale=float(self.cfg.TRAINER.BiMC.INCREMENTAL.LOGIT_SCALE),
+                )
+            state.update(image_proto=centers, base_visual_prior=centers, base_metric=metric,
+                         visual_relation_weight=weight, prototype_calibration="semantic_relation_transfer",
+                         base_bank_refinement={"family": "shared_visual", "power": .5,
+                                               "penalty": 1.0, "centering": 0.0},
+                         support_count=torch.bincount(labels, minlength=len(class_ids)), sample_cnt=len(labels))
+            self.model_without_dp.base_enhanced_visual_prototype = centers.detach().clone()
+            print(f"=> [Base-Visual-Metric] sources={len(labels)} classes={len(class_ids)} "
+                  f"within_class_shrinkage=0.5 views={self.model_without_dp._prototype_view_count()}", flush=True)
+            return
+        if use_bilevel:
+            mirror = self.model_without_dp._prototype_view_count() == 2
+            features, labels = collect(extract_loader, mirror=mirror)
             if bool(_cfg_value(self._pcdmoe(), "BASE_FINAL_REFIT_FULL_SUPPORT", False)):
                 support, support_labels = collect(support_loader, mirror=mirror)
                 query, query_labels = collect(query_loader, mirror=mirror)
@@ -3102,19 +3176,7 @@ class Runner:
             state["image_proto"] = centers
             state["base_visual_prior"] = centers
             state["base_bank_refinement"] = {"family": "mean", "metric": "cosine"}
-            if use_relation:
-                settings = self._pcdmoe()
-                query_features = torch.cat(canonical) if canonical is not None else features
-                with torch.enable_grad():
-                    state["visual_relation_weight"] = fit_visual_relation_weight(
-                        query_features, labels, centers, state["text_features"],
-                        epochs=int(settings.RELATION_EPOCHS), lr=float(settings.RELATION_LR),
-                        batch_size=int(self.cfg.DATALOADER.TRAIN.BATCH_SIZE_BASE),
-                        scale=float(self.cfg.TRAINER.BiMC.INCREMENTAL.LOGIT_SCALE),
-                    )
-                state["prototype_calibration"] = "semantic_relation_transfer"
-            else:
-                state["prototype_calibration"] = "bimc"
+            state["prototype_calibration"] = "bimc"
             state["support_count"] = torch.bincount(labels, minlength=class_ids.numel())
             state["sample_cnt"] = len(labels)
             self.model_without_dp.base_enhanced_visual_prototype = centers.detach().clone()
@@ -3623,6 +3685,7 @@ class Runner:
 
         ref_map = None
         support_batches = None
+        relation_graph = None
         for layer_position, block_idx in enumerate(block_order):
             # Reused blocks do not change downstream inputs. Invalidate all
             # deeper decisions as soon as a new expert becomes active.
@@ -3737,10 +3800,9 @@ class Runner:
                 activation_weight = float(settings.ACTIVATION_WEIGHT)
             novel_inputs = None
             if activation_weight > 0:
-                triggered_classes = [
-                    cid for cid, values in decision.class_diagnostics.items()
-                    if values.get("median_best_z") is not None and values["median_best_z"] > decision.threshold
-                ]
+                novelty_key = "class_novelty_z" if self._uses_semantic_relation_transfer() else "median_best_z"
+                triggered_classes = [cid for cid, values in decision.class_diagnostics.items()
+                                     if values.get(novelty_key) is not None and values[novelty_key] > decision.threshold]
                 novel_inputs = ref_x[torch.isin(ref_y, ref_y.new_tensor(triggered_classes))]
                 if not novel_inputs.numel():
                     raise RuntimeError("Expansion must carry a non-empty novelty witness.")
@@ -3848,6 +3910,11 @@ class Runner:
             if support_batches is None:
                 support_batches = (self.model_without_dp.cache_support_prefixes(extract_loader)
                                    if self._uses_semantic_relation_transfer() else extract_loader)
+                if self._uses_semantic_relation_transfer() and old_states[0].get("base_metric") is not None:
+                    prompt, _ = self.model_without_dp.inference_text_feature(
+                        current_class_name, self.model_without_dp.template, int(class_index[0]))
+                    text = torch.cat([state["text_features"].to(self.device) for state in old_states] + [prompt])
+                    relation_graph = semantic_relation_graph(text)
 
             for epoch in range(epochs):
                 # Prototype-based classification requires a deterministic
@@ -3877,6 +3944,8 @@ class Runner:
                     # soon as its first optimizer step changes the new expert.
                     self.model.eval()
                     bank_options = {} if bilevel_context is None else {"bilevel_context": bilevel_context}
+                    if relation_graph is not None:
+                        bank_options["relation_graph"] = relation_graph
                     bank = self._build_incremental_bank(
                         support_batches, class_index, old_states, semantic_proto, **bank_options
                     )
@@ -4347,9 +4416,9 @@ class Runner:
                 if task_id == 0 and getattr(self, "_base_for_refit", None) is not None:
                     state = dict(self._base_for_refit)
                     if self._pcdmoe().ROBUST_RD:
-                        self._restore_base_thresholds()
-                        state["rd_threshold_validation"] = self._base_pcdmoe_thresholds(None, None, None)
-                    self._refine_base_bank(state, extract_loader, None, None)
+                        state["rd_threshold_validation"] = self._base_pcdmoe_thresholds(
+                            semantic_support_loader, None, None)
+                    self._refine_base_bank(state, extract_loader, semantic_support_loader, semantic_query_loader)
                     self._capture_base_reference_accuracy_anchor(state)
                     finish_stage("base_refit")
                 elif task_id == 0:
@@ -4396,7 +4465,11 @@ class Runner:
                                 class_names, extract_loader, class_index)
                             state["class_ids"] = torch.as_tensor(class_index, device=self.device, dtype=torch.long)
                             state["class_index"] = state["class_ids"]
-                        self._refine_base_bank(state, extract_loader, semantic_support_loader, semantic_query_loader)
+                        if self._uses_semantic_relation_transfer():
+                            self._refine_base_bank(state, extract_loader, semantic_support_loader, semantic_query_loader,
+                                                   fit_templates=True)
+                        else:
+                            self._refine_base_bank(state, extract_loader, semantic_support_loader, semantic_query_loader)
                         state["base_specialization_validation"] = base_specialization
                         state["base_adapter_initialization"] = base_adapter_initialization
                         if self._uses_semantic_relation_transfer():
@@ -4411,9 +4484,12 @@ class Runner:
                         state["semantic_calibration_validation"] = self._cpu_copy(alpha_diagnostics)
                         state["rd_threshold_validation"] = self._base_pcdmoe_thresholds(
                             semantic_support_loader, semantic_query_loader, extract_loader)
-                        finish_stage("prototype_and_calibration")
-                        self._base_pcdmoe_templates(state, semantic_support_loader, semantic_query_loader)
-                        finish_stage("fomaml")
+                        if self._uses_semantic_relation_transfer():
+                            finish_stage("prototype_and_meta")
+                        else:
+                            finish_stage("prototype_and_calibration")
+                            self._base_pcdmoe_templates(state, semantic_support_loader, semantic_query_loader)
+                            finish_stage("fomaml")
                     state["encoder_version"] = 0
                     state["creation_session"] = 0
                     state["anchor_by_block"] = self._collect_class_anchors(extract_loader)
@@ -4505,6 +4581,8 @@ class Runner:
         all_logits, all_targets = [], []
         raw_centers = state_dict.get("diagnostic_raw_centers")
         raw_scores = []
+        metric_scores = []
+        raw_metric_centers = metric_unit(raw_centers, metric) if raw_centers is not None else None
         amp = torch.device(self.device).type == "cuda" and self.cfg.TRAINER.BiMC.PREC == "amp"
         for batch in tqdm(test_loader, desc=f"Global Prototype Eval {task_id}"):
             images, labels = self.parse_batch(batch)
@@ -4512,10 +4590,14 @@ class Runner:
             # score in float32 as before.
             with torch.autocast(device_type=torch.device(self.device).type, enabled=amp):
                 visual = self.model_without_dp.extract_img_feature(images)
+                if state_dict.get("prototype_views", 1) == 2:
+                    mirror = self.model_without_dp.extract_img_feature(images.flip(-1))
+                    visual = F.normalize(visual.float(), dim=-1) + F.normalize(mirror.float(), dim=-1)
             features = metric_unit(visual, metric)
             all_logits.append(100.0 * features @ prototypes.t())
             if raw_centers is not None:
-                raw_scores.append(100.0 * features @ raw_centers.T)
+                raw_scores.append(100.0 * metric_unit(visual, None) @ raw_centers.T)
+                metric_scores.append(100.0 * features @ raw_metric_centers.T)
             all_targets.append(labels)
         logits = torch.cat(all_logits, dim=0)
         targets = torch.cat(all_targets, dim=0)
@@ -4524,10 +4606,14 @@ class Runner:
             # Compare on the exact same held-out images. These diagnostics
             # never affect checkpoint selection, training or prediction.
             raw = self.evaluator.calc_accuracy(torch.cat(raw_scores), targets, task_id, class_ids=class_ids)
+            whitened = self.evaluator.calc_accuracy(torch.cat(metric_scores), targets, task_id, class_ids=class_ids)
             comparison = {
                 "raw_acc": float(raw["mean_acc"]), "graph_acc": float(result["mean_acc"]),
+                "metric_acc": float(whitened["mean_acc"]),
+                "graph_delta_pp": round(float(result["mean_acc"] - whitened["mean_acc"]), 2),
                 "delta_pp": round(float(result["mean_acc"] - raw["mean_acc"]), 2),
                 "raw_task_acc": [float(value) for value in raw["task_acc"]],
+                "metric_task_acc": [float(value) for value in whitened["task_acc"]],
                 **state_dict["relation_geometry"],
             }
             result["relation_diagnostics"] = comparison

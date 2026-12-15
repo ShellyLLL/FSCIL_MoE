@@ -39,6 +39,10 @@ class PCDMoETests(unittest.TestCase):
             bank = transfer_visual_prototypes(raw, graph, weight)
             self.assertLessEqual(float((bank - raw).norm(dim=1).max()), .10001)
             self.assertTrue(torch.equal((raw @ F.normalize(bank, dim=-1).T).argmax(1), torch.arange(count)))
+            metric = {"matrix": torch.diag(torch.logspace(-1, 1, 64)), "center": torch.zeros(64)}
+            projected = transfer_visual_prototypes(raw, graph, weight, metric)
+            cosine = F.cosine_similarity(raw @ metric["matrix"], projected @ metric["matrix"], dim=-1)
+            self.assertGreaterEqual(float(cosine.min()), (1 - .05**2)**.5 - 1e-6)
 
     def test_relation_weight_learns_using_base_visual_training_labels(self):
         text = torch.tensor([[1., 0.], [.8, .6]])
@@ -95,6 +99,27 @@ class PCDMoETests(unittest.TestCase):
         args = (scores, labels)
         self.assertEqual(session_threshold(*args, 3, 2, 1, 0.95), 0.)
         self.assertEqual(session_threshold(*args, 1, 2, 1, 0.95), 8.)
+
+    def test_relation_rd_requires_a_single_detector_to_cover_the_class(self):
+        scores = torch.tensor([[0., 4., 4.], [0., 4., 4.], [4., 0., 4.], [4., 0., 4.], [4., 4., 0.]])
+        adapter = SimpleNamespace(num_experts=3, assert_descriptors_ready=lambda: None,
+                                  get_expansion_threshold=lambda: 2.,
+                                  descriptor_scores=lambda values, require_ready: values)
+        owner = SimpleNamespace(
+            device="cpu",
+            clip_model=SimpleNamespace(visual=SimpleNamespace(transformer=SimpleNamespace(
+                resblocks=[SimpleNamespace(moe_adapter=adapter)]))),
+            cfg=SimpleNamespace(TRAINER=SimpleNamespace(BiMC=SimpleNamespace(PCDMOE=SimpleNamespace(
+                ROBUST_RD=True, SEMANTIC_RELATION_TRANSFER=True)))),
+        )
+        item = {"cls_in": scores, "labels": torch.zeros(5, dtype=torch.long), "source_ids": torch.arange(5)}
+        decision = BiMC.plan_layer_expansion(owner, 0, {0: item}, [0])
+        self.assertTrue(decision.expand)
+        self.assertEqual(decision.max_best_z, 0.)
+        self.assertEqual(decision.session_score, 4.)
+        self.assertEqual(decision.triggered_sample_count, 5)
+        scores[-1] = scores[0]
+        self.assertFalse(BiMC.plan_layer_expansion(owner, 0, {0: item}, [0]).expand)
 
     def test_meta_restores_topology_and_birth_replay_reaches_new_router(self):
         visual = VisionTransformer(4, 2, 8, 1, 1, 4)
@@ -260,7 +285,7 @@ class ActivationTests(unittest.TestCase):
 
 
 class RDCalibrationTests(unittest.TestCase):
-    def test_reference_threshold_uses_class_medians_and_current_way(self):
+    def test_reference_threshold_uses_minimum_detector_median_per_class(self):
         from engine.engine import Runner
         from main import setup_cfg
         runner = Runner.__new__(Runner)
@@ -270,33 +295,45 @@ class RDCalibrationTests(unittest.TestCase):
                                   set_expansion_threshold=thresholds.append)
         labels = torch.arange(100).repeat_interleave(3)
         scores = labels.float().reshape(-1, 1).repeat(1, 2)
-        scores[0] = 10000.
+        scores[0, 0] = 10000.
+        # Every source in this class is covered, but no single detector
+        # explains a majority of its sources.
+        scores[-3:] = torch.tensor([[0., 99.], [99., 0.], [99., 99.]])
         runner._set_base_threshold(8, adapter, scores, labels)
-        self.assertAlmostEqual(thresholds[0], float(torch.arange(100.).quantile(.95 ** .1)), places=5)
+        self.assertAlmostEqual(thresholds[0], float(torch.arange(100.).quantile(.95)), places=5)
 
-    def test_base_resume_scores_only_original_threshold_sources(self):
+    def test_relation_threshold_uses_only_reserved_base_support_sources(self):
         from engine.engine import Runner
+        from main import setup_cfg
 
         runner = Runner.__new__(Runner)
         runner.device = "cpu"
-        ids = torch.arange(8)
-        labels = ids // 4
-        runner.base_reference_source_ids = ids.tolist()
-        runner.data_manager = SimpleNamespace(get_base_source_dataloader=lambda sources: sources)
-        calibration, validation = runner._split_base_rd_reference_rows(labels, ids, ids >= 0)
-        scores = torch.stack((ids.float(), ids.float() + 1), dim=1)
-        scores[calibration] = 100
+        runner.cfg = setup_cfg("configs/datasets/cub200.yaml", "configs/trainers/pcdmoe_cub200_5shot.yaml")
+        ids = torch.arange(10, 20)
+        labels = torch.arange(2).repeat_interleave(5)
+        runner.base_semantic_validation_split = {
+            "support_source_ids": ids.tolist(), "support_shot": 5, "class_ids": [0, 1],
+        }
+        scores = torch.stack((labels.float(), labels.float() + 1), dim=1)
         rows = {"source_ids": ids, "labels": labels, "expert_in": scores}
-        runner.model_without_dp = SimpleNamespace(collect_blockwise_cls_features=lambda loader: {8: rows})
+        support, query, fit = object(), object(), object()
+
+        def scan(loader):
+            self.assertIs(loader, support)
+            return {8: rows}
+
+        runner.model_without_dp = SimpleNamespace(collect_blockwise_cls_features=scan)
         thresholds = []
         adapter = SimpleNamespace(descriptor_scores=lambda x, require_ready: x,
-                                  set_expansion_threshold=thresholds.append)
+                                  set_expansion_threshold=thresholds.append,
+                                  get_expansion_threshold=lambda: thresholds[-1])
         runner._moe_adapters = lambda: [(8, adapter)]
-        runner._restore_base_thresholds()
-        self.assertEqual(thresholds, [float(ids[validation].max())])
+        report = runner._base_pcdmoe_thresholds(support, query, fit)
+        self.assertAlmostEqual(report["thresholds"][8], .95)
+        self.assertEqual(report["threshold_shots"], 5)
         rows["source_ids"] = ids.flip(0)
-        with self.assertRaisesRegex(ValueError, "ordered reference"):
-            runner._restore_base_thresholds()
+        with self.assertRaisesRegex(ValueError, "reserved Base source IDs"):
+            runner._base_pcdmoe_thresholds(support, query, fit)
 
     def test_pcmoe_profiles_keep_base_holdout_thresholds_without_fold_data(self):
         from engine.engine import Runner
@@ -309,10 +346,10 @@ class RDCalibrationTests(unittest.TestCase):
                 runner.cfg = setup_cfg(f"configs/datasets/{dataset}.yaml", f"configs/trainers/{trainer}.yaml")
                 runner._moe_adapters = lambda: [(8, SimpleNamespace(get_expansion_threshold=lambda: 1.75))]
                 policy = runner._expansion_policy()
-                self.assertEqual(policy["session_statistic"], "max_class_median_min_historical_rd_z")
+                self.assertEqual(policy["session_statistic"], "max_class_min_historical_rd_median_z")
                 self.assertEqual(policy["expert_initialization"], "base_fomaml_layer_template")
-                self.assertEqual(policy["rd_validation"], "source_exclusive_base_class_medians")
-                self.assertEqual(policy["semantic_relation_transfer"]["version"], 2)
+                self.assertEqual(policy["rd_validation"], "source_exclusive_base_support_class_medians")
+                self.assertEqual(policy["semantic_relation_transfer"]["version"], 3)
                 report = runner._base_pcdmoe_thresholds(None, None, None)
                 self.assertEqual(report["thresholds"], {8: 1.75})
                 self.assertEqual(report["fold_calibration"], "disabled")

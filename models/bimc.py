@@ -391,19 +391,31 @@ class BiMC(nn.Module):
         settings = getattr(getattr(getattr(getattr(self, "cfg", None), "TRAINER", None),
                                    "BiMC", None), "PCDMOE", None)
         robust = bool(getattr(settings, "ROBUST_RD", False))
-        medians = {}
+        medians, class_novelty = {}, {}
+        anchor_scores = None
         session_score = best_z.max()
         if robust:
             ids = labels.unique(sorted=True)
             scores = class_medians(best_z, labels)
-            session_score = scores.max()
             medians = dict(zip(ids.tolist(), scores.tolist()))
-            novel_mask &= torch.isin(labels, ids[scores > threshold])
+            if getattr(settings, "SEMANTIC_RELATION_TRANSFER", False):
+                # A class needs one expert that covers most of its sources.
+                # Per-image minima can hide a class split across experts.
+                descriptor_medians = class_medians(per_descriptor_z, labels)
+                scores = descriptor_medians.min(dim=1).values
+                novel_mask = torch.isin(labels, ids[scores > threshold])
+                anchor_scores = descriptor_medians[scores > threshold]
+            else:
+                novel_mask &= torch.isin(labels, ids[scores > threshold])
+            session_score = scores.max()
+            class_novelty = dict(zip(ids.tolist(), scores.tolist()))
         expand = bool((session_score > threshold).item())
         triggered_count = int(novel_mask.sum().item())
-        # The migration anchor is selected over triggering samples only; this
-        # selection does not alter the per-sample expansion decision.
-        anchor_rows = per_descriptor_z[novel_mask] if expand else per_descriptor_z
+        # Pick one migration anchor for the layer from the triggering classes
+        # (or triggering samples in the older policies).
+        anchor_rows = per_descriptor_z
+        if expand:
+            anchor_rows = anchor_scores if anchor_scores is not None else per_descriptor_z[novel_mask]
         anchor_expert_id = int(anchor_rows.mean(dim=0).argmin().item())
         max_best_z = float(best_z.max().item())
         class_diagnostics = {}
@@ -419,6 +431,7 @@ class BiMC(nn.Module):
                 "mean_best_z": float(class_best_z.mean().item()),
                 "max_best_z": float(class_best_z.max().item()),
                 "median_best_z": medians.get(class_id),
+                "class_novelty_z": class_novelty.get(class_id),
             }
         decision = LayerExpansionDecision(
             block_idx=block_idx, expand=expand, max_best_z=max_best_z,
@@ -432,6 +445,7 @@ class BiMC(nn.Module):
             f"=> [Session-Expansion][B{block_idx}] support_n={decision.support_count} "
             f"triggered_samples={triggered_count} session_score={decision.session_score:.6f} "
             f"max_best_z={max_best_z:.6f} "
+            f"max_samplewise_median_z={max(medians.values(), default=max_best_z):.6f} "
             f"threshold={threshold:.6f} anchor_expert={anchor_expert_id} "
             f"decision={'EXPAND' if expand else 'REUSE'}"
         )

@@ -42,7 +42,7 @@ def load_class_heldout_recipe(path, shot, manifest, prototype_views=1):
 def class_medians(scores, labels):
     """Median per sorted class, averaging the middle pair for even counts."""
     return torch.stack([
-        scores[labels.eq(label)].quantile(0.5) for label in labels.unique(sorted=True)
+        scores[labels.eq(label)].quantile(0.5, dim=0) for label in labels.unique(sorted=True)
     ])
 
 
@@ -335,7 +335,7 @@ def semantic_relation_graph(text_prototypes):
     return inverse_root[:, None] * adjacency * inverse_root[None, :]
 
 
-def transfer_visual_prototypes(visual, graph, weight):
+def transfer_visual_prototypes(visual, graph, weight, metric=None):
     """Learn a bounded, signed graph correction in the original CLIP coordinates."""
     nodes = F.normalize(visual.float(), dim=-1)
     # The common component dominates a dense cosine graph of fine-grained
@@ -344,20 +344,28 @@ def transfer_visual_prototypes(visual, graph, weight):
     delta = F.normalize(message, dim=-1, eps=1e-6) @ weight
     # At W=0 the map is the identity. Limit the displacement of every unit
     # prototype, including unseen classes, to 0.1 (at most 5.74 degrees).
-    return nodes + delta / (10.0 * delta.norm(dim=-1, keepdim=True)).clamp_min(1.0)
+    delta = delta / (10.0 * delta.norm(dim=-1, keepdim=True)).clamp_min(1.0)
+    if metric is not None:
+        # The PC-MoE metric has zero centering. Whitening changes the angle
+        # of a raw correction, so bound its length relative to the prototype
+        # in the actual scoring coordinates as well.
+        matrix = metric["matrix"].to(nodes)
+        radius = 0.05 * (nodes @ matrix).norm(dim=-1, keepdim=True).clamp_min(1e-8)
+        delta = delta / ((delta @ matrix).norm(dim=-1, keepdim=True) / radius).clamp_min(1.0)
+    return nodes + delta
 
 
-def fit_visual_relation_weight(features, labels, visual, text, *, epochs, lr, batch_size, scale):
+def fit_visual_relation_weight(features, labels, visual, text, *, epochs, lr, batch_size, scale, metric=None):
     """Fit W_v with labeled Base training features and the global cosine classifier."""
     graph = semantic_relation_graph(text.to(visual.device))
-    features = F.normalize(features.detach().float(), dim=-1)
+    features = metric_unit(features.detach(), metric)
     visual = visual.detach().float()
     weight = nn.Parameter(visual.new_zeros((visual.size(1), visual.size(1))))
     optimizer = torch.optim.AdamW([weight], lr=lr, weight_decay=0.0)
     for _ in range(epochs):
         for rows in torch.randperm(len(labels), device=labels.device).split(batch_size):
             optimizer.zero_grad(set_to_none=True)
-            prototypes = F.normalize(transfer_visual_prototypes(visual, graph, weight), dim=-1)
+            prototypes = metric_unit(transfer_visual_prototypes(visual, graph, weight, metric), metric)
             loss = F.cross_entropy(scale * (features[rows] @ prototypes.T), labels[rows])
             if not torch.isfinite(loss):
                 raise FloatingPointError("Non-finite Base visual relation objective.")

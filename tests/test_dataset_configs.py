@@ -20,7 +20,7 @@ class DatasetConfigTests(unittest.TestCase):
                 self.assertGreater(options.PCDMOE.BASE_SEMANTIC_CE_WEIGHT, 0)
                 self.assertGreater(options.PCDMOE.BASE_VISUAL_GEOMETRY_WEIGHT, 0)
                 self.assertFalse(options.PCDMOE.SEMANTIC_EPISODES)
-                self.assertFalse(options.VISUAL_MOE.FEATURE_SPACE_HARD_ADMISSION)
+                self.assertTrue(options.VISUAL_MOE.FEATURE_SPACE_HARD_ADMISSION)
                 self.assertTrue(options.PCDMOE.ROBUST_RD)
                 self.assertEqual(options.PCDMOE.META_EPISODES, 64)
                 self.assertEqual(options.PCDMOE.PROTOTYPE_VIEWS, 2)

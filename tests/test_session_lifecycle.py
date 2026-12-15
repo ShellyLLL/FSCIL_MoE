@@ -167,6 +167,8 @@ class SessionLifecycleTests(unittest.TestCase):
         runner._refine_base_bank(state, support, None, None)
         self.assertEqual(state["support_count"].tolist(), [8, 8])
         self.assertEqual(state["prototype_calibration"], "semantic_relation_transfer")
+        self.assertEqual(state["base_bank_refinement"]["family"], "shared_visual")
+        self.assertTrue(torch.linalg.eigvalsh(state["base_metric"]["matrix"]).gt(0).all())
         self.assertFalse(state["visual_relation_weight"].requires_grad)
         self.assertFalse(torch.equal(state["visual_relation_weight"], torch.eye(8)))
         self.assertIsNone(model.clip_model.logit_scale.grad)
@@ -340,7 +342,8 @@ class SessionLifecycleTests(unittest.TestCase):
             count = int(feature_map[int(block_idx)]["cls_in"].size(0))
             return LayerExpansionDecision(
                 int(block_idx), True, 2.0, 1.0, 0, count,
-                class_diagnostics={1: {"median_best_z": 2.0}, 2: {"median_best_z": 0.5}},
+                class_diagnostics={1: {"median_best_z": 2.0, "class_novelty_z": 2.0},
+                                   2: {"median_best_z": 0.5, "class_novelty_z": 0.5}},
                 session_score=2.0)
         model.plan_layer_expansion = force_expand.__get__(model, BiMC)
 

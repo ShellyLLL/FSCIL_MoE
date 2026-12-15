@@ -31,6 +31,7 @@ TRAINER:
     FREEZE_VISUAL_BACKBONE: True
 
     VISUAL_MOE:
+      FEATURE_SPACE_HARD_ADMISSION: true
       BILEVEL_CALIBRATION: false
       ENABLE: True
       INSERT_BLOCKS: [-4, -3, -2, -1]
@@ -91,7 +92,7 @@ TRAINER:
 
     CHECKPOINT:
       ENABLE: True
-      DIR: "checkpoints/pcmoe_relation"
+      DIR: "checkpoints/pcmoe_relation_v3"
       RESUME: ""
       SAVE_EVERY_SESSION: True
 

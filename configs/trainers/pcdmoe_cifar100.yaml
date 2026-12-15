@@ -21,7 +21,7 @@ SEED: 1
 TRAINER:
   BiMC:
     CHECKPOINT:
-      DIR: checkpoints/pcmoe_cifar100_relation
+      DIR: checkpoints/pcmoe_cifar100_relation_v3
       ENABLE: true
       RESUME: ''
       SAVE_EVERY_SESSION: true
@@ -84,6 +84,7 @@ TRAINER:
       CHECK_FINAL_PD: false
     PREC: amp
     VISUAL_MOE:
+      FEATURE_SPACE_HARD_ADMISSION: true
       BILEVEL_CALIBRATION: false
       BASE_REDUCTION: 4
       BASE_SCALE_INIT: 0.5

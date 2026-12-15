@@ -667,6 +667,9 @@ class UnifiedDynamicMoETests(unittest.TestCase):
                 base_state["prototype_calibration"]="semantic_relation_transfer"
                 base_state["visual_relation_weight"]=torch.eye(8)
                 base_state["semantic_calibration_alpha"]=0.0
+                base_state["support_count"]=torch.tensor([4])
+                base_state["base_bank_refinement"]={"family": "shared_visual"}
+                base_state["base_metric"]={"version": 1, "center": torch.zeros(8), "matrix": torch.eye(8)}
             model.base_enhanced_visual_prototype=base_state["image_proto"].clone()
 
             saver=Runner.__new__(Runner)
@@ -875,17 +878,25 @@ class UnifiedDynamicMoETests(unittest.TestCase):
                 old_runner.device = torch.device("cpu")
                 old_runner._resume_completed_session = -1
                 old_runner.acc_list = []
-                for payload in (resumed_payload, saved_payload):
-                    payload["expansion_policy"]["semantic_relation_transfer"]["version"] = 1
-                    torch.save(payload, cfg.TRAINER.BiMC.CHECKPOINT.RESUME)
-                    if payload["completed_session"] > 0:
-                        with self.assertRaisesRegex(ValueError, "session_00"):
+                for version in (1, 2):
+                    for current in (resumed_payload, saved_payload):
+                        payload = copy.deepcopy(current)
+                        policy = payload["expansion_policy"]
+                        policy["semantic_relation_transfer"]["version"] = version
+                        policy["semantic_relation_transfer"].pop("metric")
+                        policy["semantic_relation_transfer"].pop("expert_admission")
+                        policy["base_prototype"] = "base_training_visual_mean"
+                        policy["base_lifecycle"] = "base_moe_then_rd_holdout_then_relation_fit_then_meta"
+                        payload["task_states"][0]["support_count"] = torch.tensor([2])
+                        torch.save(payload, cfg.TRAINER.BiMC.CHECKPOINT.RESUME)
+                        if payload["completed_session"] > 0:
+                            with self.assertRaisesRegex(ValueError, "session_00"):
+                                old_runner._load_resume_checkpoint_if_requested()
+                        else:
                             old_runner._load_resume_checkpoint_if_requested()
-                    else:
-                        old_runner._load_resume_checkpoint_if_requested()
-                        self.assertEqual(old_runner._resume_completed_session, -1)
-                        self.assertEqual(old_runner.acc_list, [])
-                        torch.testing.assert_close(old_runner._base_for_refit["image_proto"], base_state["image_proto"])
+                            self.assertEqual(old_runner._resume_completed_session, -1)
+                            self.assertEqual(old_runner.acc_list, [])
+                            torch.testing.assert_close(old_runner._base_for_refit["image_proto"], base_state["image_proto"])
 
     def test_incremental_wrapper_rollback_restores_parameter_trainability(self):
         adapter=ready_adapter()
