@@ -265,11 +265,11 @@ class UnifiedDynamicMoETests(unittest.TestCase):
         self.assertEqual(features[0]["expert_in"].shape,(4,8))
         self.assertNotIn("reference_cls_in",features[0])
 
-    def test_incremental_loo_bank_does_not_run_unused_reference_encoder(self):
+    def test_incremental_support_bank_does_not_run_unused_reference_encoder(self):
         class AdaptedOnlyClip(nn.Module):
             def encode_image(self,images,return_reference=False):
                 if return_reference:
-                    raise AssertionError("Incremental LOO bank must not compute unused reference features.")
+                    raise AssertionError("Incremental Support bank must not compute unused reference features.")
                 return F.normalize(images.float(),dim=-1)
 
         model=BiMC.__new__(BiMC)
@@ -284,12 +284,11 @@ class UnifiedDynamicMoETests(unittest.TestCase):
             "label":torch.tensor([0,0,1,1]),
             "source_ids":torch.tensor([10,11,20,21]),
         }
-        cache=model.build_leave_one_out_prototypes([batch],class_index=[0,1])
+        cache=model.build_support_prototypes([batch],class_index=[0,1])
         self.assertEqual(cache["classes"].tolist(),[0,1])
         self.assertEqual(cache["source_ids"].tolist(),[10,11,20,21])
-        self.assertEqual(cache["loo_visual_prototypes"].shape,(4,2,3))
+        self.assertEqual(cache["visual_prototypes"].shape,(2,3))
         self.assertNotIn("reference_features",cache)
-        self.assertNotIn("loo_reference_prototypes",cache)
 
     def test_vit_reference_stream_is_opt_in_and_adapted_features_match(self):
         torch.manual_seed(29)
@@ -478,6 +477,12 @@ class UnifiedDynamicMoETests(unittest.TestCase):
         self.assertFalse(result["within_accuracy_target"])
         self.assertFalse(result["within_target"])
 
+        stable=runner._historical_feature_anchor_diagnostics([state], entry_features=[current_features])
+        self.assertTrue(stable["within_target"])
+        self.assertEqual(stable["historical_prototype_accuracy_drop"],0.0)
+        changed=runner._historical_feature_anchor_diagnostics([state], entry_features=[target_features])
+        self.assertFalse(changed["within_target"])
+
     def test_expansion_requires_ready_descriptors_and_one_expert_per_session(self):
         uncalibrated=VisualMoEAdapter(8,num_experts=2,reduction=2,descriptor_dim=4)
         with self.assertRaisesRegex(RuntimeError,"uncalibrated descriptors"):
@@ -552,8 +557,8 @@ class UnifiedDynamicMoETests(unittest.TestCase):
             runner.session_diagnostics=[]
             target=runner.save_checkpoint(1,[])
             payload=torch.load(target,map_location="cpu")
-            self.assertEqual(payload["schema_version"],43)
-            self.assertEqual(payload["expansion_policy"]["version"],25)
+            self.assertEqual(payload["schema_version"],44)
+            self.assertEqual(payload["expansion_policy"]["version"],29)
             self.assertEqual(payload["base_semantic_validation_split"],runner.base_semantic_validation_split)
             restored=make_bimc(VisualMoEAdapter(8,num_experts=2,reduction=2,descriptor_dim=4))
             restored.rebuild_moe_topology(payload["moe_topology"])
@@ -569,7 +574,7 @@ class UnifiedDynamicMoETests(unittest.TestCase):
         runner=Runner.__new__(Runner)
         runner.cfg=cfg
         policy=runner._expansion_policy()
-        self.assertEqual(policy["version"],25)
+        self.assertEqual(policy["version"],29)
         self.assertEqual(policy["incremental_dropout"],0.0)
         cfg.defrost()
         cfg.TRAINER.BiMC.VISUAL_MOE.INCREMENTAL_DROPOUT=0.1
@@ -585,6 +590,9 @@ class UnifiedDynamicMoETests(unittest.TestCase):
             cfg.TRAINER.BiMC.CHECKPOINT.DIR=directory
             cfg.TRAINER.BiMC.CHECKPOINT.RESUME=""
             cfg.TRAINER.BiMC.END_SESSION=1
+            cfg.TRAINER.BiMC.PERFORMANCE_ACCEPTANCE.ENABLE=True
+            cfg.TRAINER.BiMC.PERFORMANCE_ACCEPTANCE.SESSION_BASELINE=[80.0,76.0]
+            cfg.TRAINER.BiMC.VISUAL_MOE.BILEVEL_CALIBRATION=False
             cfg.TRAINER.BiMC.VISUAL_MOE.SEMANTIC_CALIBRATION_SUPPORT_SHOT=1
             cfg.TRAINER.BiMC.VISUAL_MOE.SEMANTIC_CALIBRATION_QUERY_SHOT=1
             cfg.freeze()
@@ -657,6 +665,15 @@ class UnifiedDynamicMoETests(unittest.TestCase):
             runner._resume_completed_session=-1
             runner._resume_state_dict_list=[]
 
+            # Match real DatasetManager's deferred manifest on resume. Recipe
+            # policy validation must observe the installed checkpoint sources.
+            runner.data_manager.support_manifest=None
+            original_policy=runner._expansion_policy
+            def source_bound_policy():
+                self.assertEqual(runner.data_manager.get_support_manifest(),manifest)
+                return original_policy()
+            runner._expansion_policy=source_bound_policy
+
             random.seed(999)
             np.random.seed(999)
             torch.manual_seed(999)
@@ -712,6 +729,9 @@ class UnifiedDynamicMoETests(unittest.TestCase):
             self.assertEqual(resumed_payload["completed_session"],1)
             self.assertEqual(len(resumed_payload["task_states"]),2)
             self.assertEqual(len(resumed_payload["session_diagnostics"]),2)
+            result=resumed_payload["session_diagnostics"][1]["classifier"]["performance_acceptance"]
+            self.assertFalse(result["passed"])
+            self.assertEqual(result["failed_targets"],["Current"])
 
             # A partial incremental reference cache must not pass merely
             # because its remaining rows are individually valid manifest rows.
@@ -878,6 +898,7 @@ class UnifiedDynamicMoETests(unittest.TestCase):
         cfg.defrost()
         cfg.TRAINER.BiMC.CHECKPOINT.ENABLE=True
         cfg.TRAINER.BiMC.END_SESSION=1
+        cfg.TRAINER.BiMC.VISUAL_MOE.BILEVEL_CALIBRATION=False
         cfg.freeze()
         adapter=ready_adapter()
         adapter.set_expansion_threshold(0.875)

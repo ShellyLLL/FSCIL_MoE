@@ -6,6 +6,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 import numpy as np
 import models.clip.clip as clip
+from models.pcdmoe import class_medians, pool_source_views
 
 
 SESSION_EXPANSION_Z_THRESHOLD = 1.0
@@ -22,55 +23,79 @@ class LayerExpansionDecision:
     support_count: int
     triggered_sample_count: int = 0
     class_diagnostics: dict = None
+    triggering_source_ids: tuple = ()
 
 
 
-def build_loo_cache_from_embeddings(features, labels, source_ids, class_index=None):
-    """Build source-exclusive visual prototypes from already encoded features."""
-    feature = F.normalize(torch.as_tensor(features).detach(), dim=-1)
-    target = torch.as_tensor(labels, device=feature.device, dtype=torch.long).reshape(-1)
-    source = torch.as_tensor(source_ids, device=feature.device).reshape(-1)
-    if feature.ndim != 2 or feature.size(0) != target.numel() or source.numel() != target.numel():
-        raise ValueError("features, labels and source_ids must align for visual LOO.")
-    if not torch.isfinite(feature).all():
-        raise ValueError("visual LOO features must be finite.")
-    # A source may own multiple augmented views, but it cannot identify
-    # different semantic classes: otherwise query-exclusive LOO is ambiguous.
-    for source_id in torch.unique(source, sorted=True):
-        source_labels = torch.unique(target[source.eq(source_id)])
-        if source_labels.numel() != 1:
-            raise ValueError(
-                f"source id {int(source_id)} is associated with multiple classes."
-            )
-    classes = (
-        torch.unique(target, sorted=True)
-        if class_index is None
-        else torch.unique(torch.as_tensor(class_index, device=feature.device, dtype=torch.long), sorted=True)
-    )
-    missing_classes = classes[~torch.isin(classes, torch.unique(target))]
-    if missing_classes.numel():
-        raise ValueError(
-            f"LOO support is missing requested classes: {missing_classes.tolist()}"
-        )
-    rows_per_query = []
-    for sid in source:
-        rows = []
-        for cls in classes:
-            mask = target.eq(cls) & source.ne(sid)
-            rows.append(feature[mask].mean(0) if mask.any() else feature.new_zeros(feature.size(1)))
-        rows_per_query.append(F.normalize(torch.stack(rows), dim=-1))
-    loo_valid = torch.stack([
-        (target.eq(target[index]) & source.ne(source[index])).any()
-        for index in range(source.numel())
-    ])
-    return {
-        "features": feature,
-        "labels": target,
-        "source_ids": source,
-        "classes": classes,
-        "loo_visual_prototypes": torch.stack(rows_per_query),
-        "loo_valid": loo_valid,
-    }
+
+def build_support_cache_from_embeddings(features, labels, source_ids, class_index=None):
+    """Build full-Support prototypes with equal weight per unique image source."""
+    features = F.normalize(torch.as_tensor(features).detach().float(), dim=-1)
+    labels = torch.as_tensor(labels, device=features.device, dtype=torch.long).reshape(-1)
+    sources = torch.as_tensor(source_ids, device=features.device).reshape(-1)
+    if (features.ndim != 2 or not features.size(0) or features.size(0) != labels.numel()
+            or sources.numel() != labels.numel() or not torch.isfinite(features).all()):
+        raise ValueError("Support features, labels and source IDs must be finite and aligned.")
+    classes = labels.unique(sorted=True) if class_index is None else torch.as_tensor(
+        class_index, device=features.device, dtype=torch.long).reshape(-1)
+    if classes.unique().numel() != classes.numel() or not torch.equal(
+            classes.sort().values, labels.unique(sorted=True)):
+        raise ValueError("Requested Support classes must match the observed unique labels.")
+    for source in sources.unique():
+        if labels[sources.eq(source)].unique().numel() != 1:
+            raise ValueError("A Support source cannot belong to multiple classes.")
+    prototypes, counts = [], []
+    for class_id in classes:
+        selected = labels.eq(class_id)
+        identities = sources[selected].unique(sorted=True)
+        rows = torch.stack([features[selected & sources.eq(sid)].mean(0) for sid in identities])
+        prototypes.append(F.normalize(rows.mean(0), dim=-1))
+        counts.append(identities.numel())
+    return {"classes": classes, "labels": labels, "source_ids": sources, "features": features,
+            "visual_prototypes": torch.stack(prototypes),
+            "support_count": torch.tensor(counts, device=features.device, dtype=torch.long)}
+
+
+
+def recover_visual_center(fused, prior, weight):
+    """Invert the normalized legacy fusion when the visual center is dominant."""
+    weight = weight.to(fused.device, torch.float32).reshape(-1, 1)
+    if (weight.size(0) != fused.size(0) or not torch.isfinite(weight).all()
+            or (weight < 0).any() or (weight >= 0.5).any()):
+        raise ValueError("Legacy visual-center recovery requires a prior weight in [0, 0.5).")
+    fused = F.normalize(fused.float(), dim=-1)
+    prior = F.normalize(prior.float(), dim=-1)
+    projection = (fused * prior).sum(dim=-1, keepdim=True) * weight
+    length = projection + ((1 - weight).square() - weight.square() + projection.square()).sqrt()
+    return F.normalize(length * fused - weight * prior, dim=-1)
+
+
+def align_visual_centers(centers, class_ids, labels, at_birth, current):
+    """Move full class centers by paired anchor displacement in unit-feature space."""
+    if at_birth.shape != current.shape or current.shape != (labels.numel(), centers.size(-1)):
+        raise ValueError("Historical anchor features and labels are misaligned.")
+    membership = class_ids[:, None].eq(labels).float()
+    counts = membership.sum(dim=-1, keepdim=True)
+    if (counts == 0).any() or not membership.sum(dim=0).eq(1).all():
+        raise ValueError("Historical anchors must cover and belong to the recorded classes.")
+    delta = F.normalize(current.float(), dim=-1) - F.normalize(at_birth.float(), dim=-1)
+    return F.normalize(centers + (membership @ delta) / counts, dim=-1)
+
+
+def bilevel_prototypes(visual, prompt, description, base_visual, is_novel, *,
+                       visual_weight, text_weight, cross_modal_weight, similarity_scale):
+    """Run BiMC visual/text calibration and fuse the two class centers."""
+    weights = (visual_weight, text_weight, cross_modal_weight)
+    if not all(0 <= weight <= 1 for weight in weights) or not 0 < similarity_scale < float("inf"):
+        raise ValueError("BiMC requires finite mixing weights and a positive similarity scale.")
+    visual = F.normalize(visual.float(), dim=-1)
+    base_visual = F.normalize(base_visual.float(), dim=-1)
+    # Dense visual affinities give a class prior, independently of query scoring.
+    affinity = (similarity_scale * (visual @ base_visual.T)).softmax(dim=-1)
+    visual = torch.lerp(visual, affinity @ base_visual, is_novel[:, None].float() * visual_weight)
+    language = torch.lerp(F.normalize(prompt.float(), dim=-1), description.float(), text_weight)
+    return F.normalize(torch.lerp(F.normalize(visual, dim=-1),
+                                  F.normalize(language, dim=-1), cross_modal_weight), dim=-1)
 
 
 def load_clip_to_cpu(cfg):
@@ -161,6 +186,10 @@ class BiMC(nn.Module):
         method = getattr(self.clip_model, "extract_img_feature_from_reference_prefix", None)
         if not callable(method):
             raise TypeError("The visual encoder does not expose differentiable feature-anchor replay.")
+        if not torch.is_grad_enabled() and prefix_tokens.size(0) > 32:
+            # Anchor/reference replay can contain hundreds of images. Keep
+            # per-forward activation memory bounded on desktop GPUs.
+            return torch.cat([method(batch) for batch in prefix_tokens.split(32)], dim=0)
         return method(prefix_tokens)
 
     @torch.no_grad()
@@ -251,13 +280,8 @@ class BiMC(nn.Module):
         return result
 
     @torch.no_grad()
-    def build_leave_one_out_prototypes(self, loader, class_index=None):
-        """Collect a support cache with stable source ids and per-query LOO means.
-
-        ``loo_visual_prototypes[i, j]`` is class ``j``'s support mean after
-        removing all views having query ``i``'s source id.  This prevents a
-        query from winning merely because its own augmented view is in support.
-        """
+    def build_support_prototypes(self, loader, class_index=None):
+        """Collect deterministic full-Support prototypes and source identities."""
         features, labels, source_ids = [], [], []
         next_id = 0
         was_training = self.training
@@ -271,16 +295,32 @@ class BiMC(nn.Module):
                     raise ValueError("support source ids must align with labels.")
                 next_id += y.numel()
                 adapted = self.clip_model.encode_image(images)
+                views = self._prototype_view_count()
+                if views == 2:
+                    mirrored = self.clip_model.encode_image(images.flip(-1))
+                    adapted = pool_source_views(torch.stack((adapted,mirrored),dim=1))
+                elif views != 1:
+                    raise ValueError("PROTOTYPE_VIEWS must be 1 or 2.")
                 features.append(F.normalize(adapted, dim=-1).detach().cpu())
                 labels.append(y.detach().cpu())
                 source_ids.append(sid.detach().cpu())
         finally:
             self.train(was_training)
+        if not features:
+            raise ValueError("Support loader must contain at least one sample.")
         labels, source_ids = torch.cat(labels).long(), torch.cat(source_ids)
-        adapted_cache = build_loo_cache_from_embeddings(
+        adapted_cache = build_support_cache_from_embeddings(
             torch.cat(features), labels, source_ids, class_index
         )
         return adapted_cache
+
+    def _prototype_view_count(self):
+        trainer = getattr(getattr(self,"cfg",None),"TRAINER",None)
+        options = getattr(getattr(trainer,"BiMC",None),"PCDMOE",None)
+        views = int(getattr(options,"PROTOTYPE_VIEWS",1))
+        if views not in (1,2):
+            raise ValueError("PROTOTYPE_VIEWS must be 1 or 2.")
+        return views
 
     @staticmethod
     def _state_class_ids(state, device=None):
@@ -326,6 +366,15 @@ class BiMC(nn.Module):
         threshold = adapter.get_expansion_threshold()
         best_z, _ = per_descriptor_z.min(dim=1)
         novel_mask = best_z > threshold
+        settings = getattr(getattr(getattr(getattr(self, "cfg", None), "TRAINER", None),
+                                   "BiMC", None), "PCDMOE", None)
+        robust = bool(getattr(settings, "ROBUST_RD", False))
+        medians = {}
+        if robust:
+            ids = labels.unique(sorted=True)
+            scores = class_medians(best_z, labels)
+            medians = dict(zip(ids.tolist(), scores.tolist()))
+            novel_mask &= torch.isin(labels, ids[scores > threshold])
         expand = bool(novel_mask.any().item())
         triggered_count = int(novel_mask.sum().item())
         # The migration anchor is selected over triggering samples only; this
@@ -345,12 +394,14 @@ class BiMC(nn.Module):
                 "novel_sample_count": int(class_novel.sum().item()),
                 "mean_best_z": float(class_best_z.mean().item()),
                 "max_best_z": float(class_best_z.max().item()),
+                "median_best_z": medians.get(class_id),
             }
         decision = LayerExpansionDecision(
             block_idx=block_idx, expand=expand, max_best_z=max_best_z,
             threshold=threshold, anchor_expert_id=anchor_expert_id,
             support_count=int(values.size(0)), triggered_sample_count=triggered_count,
             class_diagnostics=class_diagnostics,
+            triggering_source_ids=tuple(int(source) for source in sources[novel_mask].tolist()),
         )
         print(
             f"=> [Session-Expansion][B{block_idx}] support_n={decision.support_count} "
@@ -502,6 +553,11 @@ class BiMC(nn.Module):
         class_rows = matches.long().argmax(dim=1)
         images_proto = images_proto[class_rows]
         reference_images_proto = reference_images_proto[class_rows]
+        if cls_begin_index > 0 and self._prototype_view_count() == 2:
+            cache = self.build_support_prototypes(loader,class_index)
+            if not torch.equal(cache["classes"].cpu(),class_ids.cpu()):
+                raise ValueError("Pooled Support class ordering differs from task statistics.")
+            images_proto = cache["visual_prototypes"].to(self.device)
         support_count = torch.stack([
             anchor_labels.eq(class_id).sum() for class_id in class_ids
         ]).to(dtype=torch.long)

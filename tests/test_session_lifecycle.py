@@ -113,6 +113,34 @@ class CheckpointSourceIdentityTests(unittest.TestCase):
 
 
 class SessionLifecycleTests(unittest.TestCase):
+    def test_large_base_anchor_selection_is_bounded_and_uses_same_hash_rule(self):
+        import numpy as np
+        import hashlib
+        from torch.utils.data import DataLoader,Dataset
+        class Large(Dataset):
+            source_ids=np.arange(5000)
+            labels=np.repeat([0,1],2500)
+            def __len__(self):return len(self.labels)
+            def __getitem__(self,i):
+                return {'image':torch.arange(8).float()+i/5000.,'label':int(self.labels[i]),'source_ids':i}
+        cfg=SimpleNamespace(TRAINER=SimpleNamespace(BiMC=SimpleNamespace(
+            VISUAL_MOE=SimpleNamespace(ENABLE=True,FEATURE_SPACE_ANCHORS_PER_CLASS=2))))
+        model=BiMC.__new__(BiMC);nn.Module.__init__(model)
+        model.cfg=cfg;model.device='cpu';model.clip_model=TinyCLIP()
+        runner=Runner.__new__(Runner);runner.cfg=cfg;runner.device='cpu'
+        runner.model=runner.model_without_dp=model
+        count=[];original=model.extract_reference_prefix_tokens
+        def encoded(images):count.append(len(images));return original(images)
+        model.extract_reference_prefix_tokens=encoded
+        data=Large();record=runner._collect_final_feature_anchors(DataLoader(data,batch_size=64),0)
+        expected=[]
+        for cid in [0,1]:
+            rows=np.flatnonzero(data.labels==cid).tolist()
+            rows.sort(key=lambda row:hashlib.sha256(f'fscil-feature-anchor:0:{cid}:{row}'.encode()).digest())
+            expected.extend(rows[:2])
+        self.assertEqual(record['source_ids'].tolist(),expected)
+        self.assertEqual(sum(count),4)
+
     def test_base_to_incremental_session_trains_migrated_experts_and_freezes(self):
         torch.manual_seed(23)
         optim = SimpleNamespace(
@@ -122,7 +150,7 @@ class SessionLifecycleTests(unittest.TestCase):
         )
         inc = SimpleNamespace(
             EPOCHS=2, LOGIT_SCALE=20.0, L2SP_WEIGHT=1e-3,
-            FEATURE_SPACE_PRESERVATION_WEIGHT=1.0, RD_WEIGHT=1.0,
+            FEATURE_SPACE_PRESERVATION_WEIGHT=1.0, RD_WEIGHT=1.0, HISTORICAL_CE_WEIGHT=1.0,
         )
         moe = SimpleNamespace(
             ENABLE=True, NUM_BASE_EXPERTS=2, DESCRIPTOR_RESIDUAL_RANK=2,
@@ -221,6 +249,20 @@ class SessionLifecycleTests(unittest.TestCase):
             return LayerExpansionDecision(int(block_idx), True, 2.0, 1.0, 0, count)
         model.plan_layer_expansion = force_expand.__get__(model, BiMC)
 
+        cfg.TRAINER.BiMC.PCDMOE = SimpleNamespace(ROBUST_RD=True, ACTIVATION_WEIGHT=0.0)
+        moe.FEATURE_SPACE_HARD_ADMISSION = False
+        runner.data_manager = SimpleNamespace(get_base_source_dataloader=lambda: None)
+        runner._base_reference_feature_diagnostics = lambda _: {
+            "available": True, "within_target": False,
+        }
+        runner._historical_feature_anchor_diagnostics = lambda _, entry_features=None: {
+            "available": True, "within_target": False,
+        }
+
+        def unexpected_admission(*args, **kwargs):
+            self.fail("Diagnostic-only drift must leave the trained expert deployed.")
+
+        runner._admit_incremental_expert = unexpected_admission
         novel_a = make_batch(1, torch.tensor([0.,1.,0.,0.,0.,0.,0.,0.]), 20)
         novel_b = make_batch(2, torch.tensor([0.,0.,1.,0.,0.,0.,0.,0.]), 30)
         result = runner.train_incremental_task(
@@ -228,6 +270,8 @@ class SessionLifecycleTests(unittest.TestCase):
             ["novel_a", "novel_b"], [base_state],
         )
         self.assertEqual(len(result["expanded"]), 2)
+        self.assertFalse(result["feature_space_acceptance"]["within_target"])
+        self.assertFalse(result["historical_feature_space_acceptance"]["within_target"])
         self.assertEqual(sequential_checks, ["block0_trained_and_frozen_before_block1_decision"])
         self.assertEqual(result["task_state"]["class_ids"].tolist(), [1,2])
         torch.testing.assert_close(base_state["image_proto"], original_base_prototype, rtol=0, atol=0)
@@ -239,11 +283,16 @@ class SessionLifecycleTests(unittest.TestCase):
         for _, adapter in runner._moe_adapters():
             self.assertEqual(adapter.num_experts, 3)
             self.assertTrue(all(not p.requires_grad for p in adapter.parameters()))
+            with torch.no_grad():
+                _, weights = adapter.routing_outputs(torch.zeros(1, adapter.router.dim))
+            self.assertEqual(weights.shape, (1, 3))
+            self.assertGreater(weights[0, 2].item(), 0.0)
         for history in result["training"].values():
             self.assertEqual(history["classification_samples_per_epoch"], [16,16])
             self.assertEqual(len(history["l2sp_loss"]), 2)
             self.assertEqual(len(history["ce_loss"]), 2)
             self.assertEqual(len(history["feature_space_loss"]), 2)
+            self.assertEqual(len(history["historical_ce_loss"]), 2)
             self.assertEqual(len(history["routing_preservation_loss"]), 2)
             self.assertEqual(len(history["layer_feature_preservation_loss"]), 2)
             self.assertEqual(

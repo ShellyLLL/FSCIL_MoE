@@ -409,167 +409,58 @@ def classification_diagnostics(logits, labels, class_ids, base_ids, novel_ids):
     }, predictions.detach().cpu()
 
 
+
 def prototype_generalization_diagnostics(
-    support_features, support_labels, support_loo_prototypes,
-    test_features, test_labels, global_prototypes, class_ids,
-    old_class_count, base_ids, novel_ids, logit_scale,
+    support_features, support_labels, test_features, test_labels,
+    global_prototypes, class_ids, old_class_count, base_ids, novel_ids, logit_scale,
+    metric=None,
 ):
-    """Compare support resubstitution, source-exclusive LOO and held-out test.
-
-    The same raw visual prototype bank is used for support resubstitution and
-    test. For each support query, every novel prototype is replaced by the
-    source-exclusive LOO prototype built without that query's source id.
-    """
+    """Compare full-Support resubstitution against independent test samples."""
+    from models.pcdmoe import metric_unit
     device = global_prototypes.device
-    support_features = F.normalize(
-        torch.as_tensor(support_features, device=device).float(), dim=-1
-    )
-    support_labels = torch.as_tensor(
-        support_labels, device=device, dtype=torch.long
-    ).reshape(-1)
-    support_loo_prototypes = torch.as_tensor(
-        support_loo_prototypes, device=device
-    ).float()
-    test_features = F.normalize(
-        torch.as_tensor(test_features, device=device).float(), dim=-1
-    )
-    test_labels = torch.as_tensor(
-        test_labels, device=device, dtype=torch.long
-    ).reshape(-1)
-    global_prototypes = F.normalize(
-        torch.as_tensor(global_prototypes, device=device).float(), dim=-1
-    )
-    class_ids = torch.as_tensor(class_ids, device=device, dtype=torch.long).reshape(-1)
-    base_ids = torch.as_tensor(base_ids, device=device, dtype=torch.long).reshape(-1)
-    novel_ids = torch.as_tensor(novel_ids, device=device, dtype=torch.long).reshape(-1)
+    prototypes = metric_unit(torch.as_tensor(global_prototypes, device=device), metric)
+    support = metric_unit(torch.as_tensor(support_features, device=device), metric)
+    test = metric_unit(torch.as_tensor(test_features, device=device), metric)
+    class_ids = torch.as_tensor(class_ids, device=device, dtype=torch.long)
+    novel_ids = torch.as_tensor(novel_ids, device=device, dtype=torch.long)
+    base_ids = torch.as_tensor(base_ids, device=device, dtype=torch.long)
+    support_labels = torch.as_tensor(support_labels, device=device, dtype=torch.long)
+    test_labels = torch.as_tensor(test_labels, device=device, dtype=torch.long)
+    if (support.ndim != 2 or test.ndim != 2 or prototypes.ndim != 2
+            or support.size(1) != prototypes.size(1) or test.size(1) != prototypes.size(1)
+            or support.size(0) != support_labels.numel() or test.size(0) != test_labels.numel()
+            or prototypes.size(0) != class_ids.numel() or not 0 <= old_class_count <= class_ids.numel()
+            or not all(torch.isfinite(v).all() for v in (support, test, prototypes))):
+        raise ValueError("Support, test and prototype tensors must be finite and aligned.")
+    if (not torch.isin(support_labels, novel_ids).all() or not torch.isin(test_labels, class_ids).all()
+            or not torch.isin(novel_ids, class_ids).all() or not torch.isin(base_ids, class_ids).all()):
+        raise ValueError("Labels and Base/Novel IDs must belong to the classifier.")
+    support_diag, pred_support = classification_diagnostics(
+        logit_scale * support @ prototypes.T, support_labels, class_ids, base_ids, novel_ids)
+    test_diag, pred_test = classification_diagnostics(
+        logit_scale * test @ prototypes.T, test_labels, class_ids, base_ids, novel_ids)
 
-    if global_prototypes.ndim != 2 or global_prototypes.size(0) != class_ids.numel():
-        raise ValueError("Global visual prototypes and class ids must align.")
-    if torch.unique(class_ids).numel() != class_ids.numel():
-        raise ValueError("Global class ids must be unique.")
-    if support_features.ndim != 2 or support_features.size(0) != support_labels.numel():
-        raise ValueError("Support features and labels must align.")
-    if test_features.ndim != 2 or test_features.size(0) != test_labels.numel():
-        raise ValueError("Test features and labels must align.")
-    if support_features.size(1) != global_prototypes.size(1) or test_features.size(1) != global_prototypes.size(1):
-        raise ValueError("Support, test and prototype feature dimensions must agree.")
-    if not 0 <= int(old_class_count) <= class_ids.numel():
-        raise ValueError("old_class_count is outside the global classifier.")
-    novel_count = class_ids.numel() - int(old_class_count)
-    if support_loo_prototypes.shape != (
-        support_features.size(0), novel_count, global_prototypes.size(1)
-    ):
-        raise ValueError("Support LOO prototypes must have shape [support, novel_classes, dim].")
-    if not torch.isfinite(support_features).all() or not torch.isfinite(test_features).all():
-        raise ValueError("Support and test features must be finite.")
-    if not torch.isfinite(global_prototypes).all() or not torch.isfinite(support_loo_prototypes).all():
-        raise ValueError("Visual prototypes must be finite.")
-    if not torch.isin(support_labels, novel_ids).all():
-        raise ValueError("Support LOO diagnostics expect current-session novel labels only.")
-    if not torch.isin(test_labels, class_ids).all():
-        raise ValueError("Test labels contain classes outside the global classifier.")
-    if not torch.isin(base_ids, class_ids).all() or not torch.isin(novel_ids, class_ids).all():
-        raise ValueError("Base/Novel IDs must belong to the global classifier.")
+    def accuracy(predictions, labels, selected):
+        predictions = predictions.to(labels.device)
+        return float(predictions[selected].eq(labels[selected]).float().mean()) if selected.any() else None
 
-    support_count = support_features.size(0)
-    support_resub_logits = float(logit_scale) * support_features @ global_prototypes.t()
-    support_prototypes = torch.cat(
-        [
-            global_prototypes[:int(old_class_count)].unsqueeze(0).expand(
-                support_count, -1, -1
-            ),
-            F.normalize(support_loo_prototypes, dim=-1),
-        ],
-        dim=1,
-    )
-    support_loo_logits = float(logit_scale) * torch.einsum(
-        "bd,bcd->bc", support_features, support_prototypes
-    )
-    test_logits = float(logit_scale) * test_features @ global_prototypes.t()
+    support_acc = accuracy(pred_support, support_labels, torch.isin(support_labels, novel_ids))
+    test_acc = accuracy(pred_test, test_labels, torch.isin(test_labels, novel_ids))
+    gaps = {}
+    for cid in novel_ids.tolist():
+        a = accuracy(pred_support, support_labels, support_labels.eq(cid))
+        b = accuracy(pred_test, test_labels, test_labels.eq(cid))
+        gaps[str(cid)] = {"support_accuracy": a, "test_accuracy": b,
+                          "support_minus_test": None if a is None or b is None else a-b}
+    return {"protocol": "One full-Support prototype bank for training and test.",
+            "support_sample_count": len(support), "test_sample_count": len(test),
+            "support_resubstitution": {"novel_accuracy": support_acc, "classification": support_diag},
+            "test": {"base_accuracy": accuracy(pred_test, test_labels, torch.isin(test_labels, base_ids)),
+                     "novel_accuracy": test_acc, "classification": test_diag},
+            "novel_support_minus_test_accuracy": None if support_acc is None or test_acc is None else support_acc-test_acc,
+            "novel_per_class_gap": gaps,
+            "interpretation_limit": "Support sources participated in incremental optimization and prototype fitting. Use independent Query for validation."}
 
-    resub_diag, resub_predictions = classification_diagnostics(
-        support_resub_logits, support_labels, class_ids, base_ids, novel_ids
-    )
-    loo_diag, loo_predictions = classification_diagnostics(
-        support_loo_logits, support_labels, class_ids, base_ids, novel_ids
-    )
-    test_diag, test_predictions = classification_diagnostics(
-        test_logits, test_labels, class_ids, base_ids, novel_ids
-    )
-
-    support_novel_mask = torch.isin(support_labels, novel_ids)
-    test_base_mask = torch.isin(test_labels, base_ids)
-    test_novel_mask = torch.isin(test_labels, novel_ids)
-
-    def accuracy(predictions, labels, mask):
-        # classification_diagnostics intentionally returns CPU predictions for
-        # downstream post-hoc analysis. The prototype tensors and labels here
-        # may live on CUDA, so align all operands before boolean indexing.
-        labels = torch.as_tensor(labels, dtype=torch.long).reshape(-1)
-        predictions = torch.as_tensor(
-            predictions, device=labels.device, dtype=labels.dtype
-        ).reshape(-1)
-        mask = torch.as_tensor(
-            mask, device=labels.device, dtype=torch.bool
-        ).reshape(-1)
-        if predictions.shape != labels.shape or mask.shape != labels.shape:
-            raise ValueError("Predictions, labels and accuracy mask must align.")
-        if not bool(mask.any().item()):
-            return None
-        return float(predictions[mask].eq(labels[mask]).float().mean().item())
-
-    support_loo_novel = accuracy(loo_predictions, support_labels, support_novel_mask)
-    test_novel = accuracy(test_predictions, test_labels, test_novel_mask)
-    per_class_gap = {}
-    for class_id in novel_ids.detach().cpu().tolist():
-        support_mask = support_labels.eq(int(class_id))
-        test_mask = test_labels.eq(int(class_id))
-        support_acc = accuracy(loo_predictions, support_labels, support_mask)
-        test_acc = accuracy(test_predictions, test_labels, test_mask)
-        per_class_gap[str(int(class_id))] = {
-            "support_loo_accuracy": support_acc,
-            "test_accuracy": test_acc,
-            "support_minus_test": (
-                None if support_acc is None or test_acc is None
-                else float(support_acc - test_acc)
-            ),
-        }
-
-    return {
-        "protocol": (
-            "Raw visual global prototypes; support queries use source-exclusive LOO "
-            "novel prototypes, while test queries use the same full support-derived "
-            "prototype bank. Semantic prototype calibration is intentionally excluded."
-        ),
-        "support_sample_count": int(support_count),
-        "test_sample_count": int(test_labels.numel()),
-        "support_resubstitution": {
-            "novel_accuracy": accuracy(
-                resub_predictions, support_labels, support_novel_mask
-            ),
-            "classification": resub_diag,
-        },
-        "support_loo": {
-            "novel_accuracy": support_loo_novel,
-            "classification": loo_diag,
-        },
-        "test": {
-            "base_accuracy": accuracy(test_predictions, test_labels, test_base_mask),
-            "novel_accuracy": test_novel,
-            "classification": test_diag,
-        },
-        "novel_support_loo_minus_test_accuracy": (
-            None if support_loo_novel is None or test_novel is None
-            else float(support_loo_novel - test_novel)
-        ),
-        "novel_per_class_gap": per_class_gap,
-        "interpretation_limit": (
-            "Support sources participated in incremental optimization. LOO removes "
-            "the query source from prototype construction, but does not make the "
-            "support query an independent validation example. Interpret the "
-            "support-test gap as an overfitting indicator, not a standalone proof."
-        ),
-    }
 
 
 @torch.no_grad()
@@ -577,12 +468,7 @@ def collect_support_generalization_diagnostics(
     runner, support_loader, test_loader, support_class_ids, old_states,
     base_ids, novel_ids, logit_scale,
 ):
-    """Measure support LOO using only the novel classes present in that loader.
-
-    `support_class_ids` describes the Session-1 support loader. The LOO bank
-    must be built only for `novel_ids`; Base prototypes are supplied separately
-    by `old_states` inside `_build_incremental_bank`.
-    """
+    """Measure full-Support fitting and independent test accuracy."""
     support_class_ids = torch.unique(
         torch.as_tensor(support_class_ids, dtype=torch.long).reshape(-1), sorted=True
     )
@@ -593,7 +479,7 @@ def collect_support_generalization_diagnostics(
     if novel_ids.numel() == 0:
         raise ValueError("Support generalization requires at least one novel class.")
     if torch.isin(novel_ids, base_ids).any():
-        raise ValueError("Base and novel class IDs must be disjoint for support LOO.")
+        raise ValueError("Base and novel class IDs must be disjoint for Support diagnostics.")
     if not torch.equal(support_class_ids, novel_ids):
         raise ValueError(
             "Session-1 support loader classes must match novel_ids exactly; "
@@ -603,8 +489,6 @@ def collect_support_generalization_diagnostics(
     with preserve_diagnostic_state(runner):
         runner.model.eval()
         _set_masks(runner, {})
-        # _build_incremental_bank validates cache["loo_valid"] before returning.
-        # The public bank contains features/prototypes, not the temporary validity mask.
         bank = runner._build_incremental_bank(support_loader, novel_ids, old_states)
         test_features, test_labels, _, _ = runner.model_without_dp.inference_all_img_feature(
             test_loader
@@ -612,7 +496,6 @@ def collect_support_generalization_diagnostics(
         return prototype_generalization_diagnostics(
             support_features=bank["features"],
             support_labels=bank["labels"],
-            support_loo_prototypes=bank["novel_loo"],
             test_features=test_features,
             test_labels=test_labels,
             global_prototypes=bank["global_full"],
@@ -621,6 +504,7 @@ def collect_support_generalization_diagnostics(
             base_ids=base_ids,
             novel_ids=novel_ids,
             logit_scale=logit_scale,
+            metric=bank.get("base_metric"),
         )
 
 
@@ -841,7 +725,7 @@ def collect_gradient_diagnostics(
             }
             _set_masks(runner, disabled_later)
             runner.model.eval()
-            # Rebuild the LOO classifier under the topology that existed when
+            # Rebuild the Support classifier under the topology that existed when
             # this block was trained (later same-Session expansions are absent).
             bank = runner._build_incremental_bank(
                 support_loader, class_index, old_states

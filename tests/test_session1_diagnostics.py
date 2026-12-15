@@ -100,7 +100,7 @@ class Session1DiagnosticsTests(unittest.TestCase):
         no_clip = gradient_objective_diagnostics(ce, pd, pd_weight=0.0, clip_max_norm=100.0)
         self.assertEqual(no_clip["global_clip_coefficient"], 1.0)
 
-    def test_prototype_generalization_uses_source_exclusive_loo(self):
+    def test_prototype_generalization_uses_full_support(self):
         class_ids = torch.tensor([0, 1, 2])
         base_ids = torch.tensor([0])
         novel_ids = torch.tensor([1, 2])
@@ -116,12 +116,6 @@ class Session1DiagnosticsTests(unittest.TestCase):
             [-1.0, 0.0],
         ])
         support_labels = torch.tensor([1, 1, 2, 2])
-        loo = torch.tensor([
-            [[0.0, 1.0], [-1.0, 0.0]],
-            [[0.0, 1.0], [-1.0, 0.0]],
-            [[0.0, 1.0], [-1.0, 0.0]],
-            [[0.0, 1.0], [-1.0, 0.0]],
-        ])
         test_features = torch.tensor([
             [1.0, 0.0],
             [0.0, 1.0],
@@ -129,15 +123,15 @@ class Session1DiagnosticsTests(unittest.TestCase):
         ])
         test_labels = torch.tensor([0, 1, 2])
         result = prototype_generalization_diagnostics(
-            support_features, support_labels, loo,
+            support_features, support_labels,
             test_features, test_labels, global_prototypes, class_ids,
             old_class_count=1, base_ids=base_ids, novel_ids=novel_ids,
             logit_scale=10.0,
         )
-        self.assertAlmostEqual(result["support_loo"]["novel_accuracy"], 1.0)
+        self.assertAlmostEqual(result["support_resubstitution"]["novel_accuracy"], 1.0)
         self.assertAlmostEqual(result["test"]["base_accuracy"], 1.0)
         self.assertAlmostEqual(result["test"]["novel_accuracy"], 1.0)
-        self.assertAlmostEqual(result["novel_support_loo_minus_test_accuracy"], 0.0)
+        self.assertAlmostEqual(result["novel_support_minus_test_accuracy"], 0.0)
         self.assertIn("participated in incremental optimization", result["interpretation_limit"])
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required for mixed-device regression")
@@ -153,30 +147,24 @@ class Session1DiagnosticsTests(unittest.TestCase):
             [0.0, 1.0], [0.0, 1.0], [-1.0, 0.0], [-1.0, 0.0],
         ])
         support_labels = torch.tensor([1, 1, 2, 2])
-        loo = torch.tensor([
-            [[0.0, 1.0], [-1.0, 0.0]],
-            [[0.0, 1.0], [-1.0, 0.0]],
-            [[0.0, 1.0], [-1.0, 0.0]],
-            [[0.0, 1.0], [-1.0, 0.0]],
-        ])
         test_features = torch.tensor([
             [1.0, 0.0], [0.0, 1.0], [-1.0, 0.0],
         ])
         test_labels = torch.tensor([0, 1, 2])
         result = prototype_generalization_diagnostics(
-            support_features, support_labels, loo,
+            support_features, support_labels,
             test_features, test_labels, global_prototypes, class_ids,
             old_class_count=1, base_ids=base_ids, novel_ids=novel_ids,
             logit_scale=10.0,
         )
-        self.assertAlmostEqual(result["support_loo"]["novel_accuracy"], 1.0)
+        self.assertAlmostEqual(result["support_resubstitution"]["novel_accuracy"], 1.0)
         self.assertAlmostEqual(result["test"]["base_accuracy"], 1.0)
         self.assertAlmostEqual(result["test"]["novel_accuracy"], 1.0)
 
-    def test_prototype_generalization_rejects_misaligned_loo_cache(self):
+    def test_prototype_generalization_rejects_misaligned_features(self):
         with self.assertRaises(ValueError):
             prototype_generalization_diagnostics(
-                torch.randn(2, 3), torch.tensor([1, 1]), torch.randn(2, 1, 2),
+                torch.randn(2, 4), torch.tensor([1, 1]),
                 torch.randn(2, 3), torch.tensor([0, 1]),
                 torch.randn(2, 3), torch.tensor([0, 1]),
                 old_class_count=1, base_ids=torch.tensor([0]),
@@ -193,20 +181,14 @@ class Session1DiagnosticsTests(unittest.TestCase):
             "features": features,
             "labels": labels,
             "source_ids": source_ids,
+            "visual_prototypes": torch.stack([features[labels.eq(c)].mean(0) for c in [1, 2]]),
+            "support_count": torch.tensor([2, 2]),
             "classes": torch.tensor([1, 2]),
-            "loo_visual_prototypes": torch.tensor([
-                [[0.8, 0.6], [0.6, 0.8]],
-                [[1.0, 0.0], [0.6, 0.8]],
-                [[1.0, 0.0], [0.6, 0.8]],
-                [[1.0, 0.0], [0.0, 1.0]],
-            ]),
-            "loo_valid": torch.ones(4, dtype=torch.bool),
         }
 
         class DummyModel:
-            def build_leave_one_out_prototypes(self, loader, class_index):
+            def build_support_prototypes(self, loader, class_index):
                 return cache
-
         runner = Runner.__new__(Runner)
         runner.model_without_dp = DummyModel()
         runner.device = torch.device("cpu")
@@ -220,96 +202,23 @@ class Session1DiagnosticsTests(unittest.TestCase):
         self.assertTrue(torch.equal(bank["source_ids"], source_ids))
         self.assertEqual(bank["global_ids"].tolist(), [0, 1, 2])
         self.assertEqual(bank["global_full"].shape, (3, 2))
-        self.assertNotIn("loo_valid", bank)
 
-    def test_one_shot_loo_uses_semantic_prior_instead_of_self_inclusive_visual_prototype(self):
-        cache = {
-            "features": torch.tensor([[1.0, 0.0]]),
-            "labels": torch.tensor([1]),
-            "source_ids": torch.tensor([42]),
-            "classes": torch.tensor([1]),
-            "loo_visual_prototypes": torch.tensor([[[1.0, 0.0]]]),
-            "loo_valid": torch.tensor([False]),
-        }
 
-        class DummyModel:
-            def build_leave_one_out_prototypes(self, loader, class_index):
-                return cache
 
-        runner = Runner.__new__(Runner)
-        runner.model_without_dp = DummyModel()
-        runner.device = torch.device("cpu")
-        runner._semantic_guided_visual_prototype_calibration = (
-            lambda visual, semantic, counts, old_states: (
-                visual.clone(), {"calibrated": True}
-            )
-        )
-        runner._semantic_retrieval_prior = (
-            lambda semantic, base_semantic, base_visual: (
-                torch.tensor([[0.0, 1.0]]), torch.ones(1),
-                torch.tensor([[0]]), torch.ones(1, 1),
-            )
-        )
-        old_states = [{
-            "image_proto": torch.tensor([[1.0, 0.0]]),
-            "description_proto": torch.tensor([[1.0, 0.0]]),
-            "class_ids": torch.tensor([0]),
-        }]
-        bank = runner._build_incremental_bank(
-            [], torch.tensor([1]), old_states,
-            semantic_proto=torch.tensor([[0.0, 1.0]]),
-        )
 
-        # Full support prototype is retained for independent inference queries.
-        torch.testing.assert_close(bank["novel_full"], torch.tensor([[1.0, 0.0]]))
-        # The training query's own class column must not contain its support image.
-        torch.testing.assert_close(bank["novel_loo"][0, 0], torch.tensor([0.0, 1.0]))
-        self.assertEqual(
-            bank["semantic_calibration_loo"]["one_shot_fallback"],
-            "source_exclusive_base_semantic_retrieval_prior",
-        )
-        self.assertEqual(bank["semantic_calibration_loo"]["one_shot_fallback_rows"], 1)
 
-    def test_one_shot_loo_without_semantics_fails_instead_of_leaking_support_feature(self):
-        cache = {
-            "features": torch.tensor([[1.0, 0.0]]),
-            "labels": torch.tensor([1]),
-            "source_ids": torch.tensor([42]),
-            "classes": torch.tensor([1]),
-            "loo_visual_prototypes": torch.tensor([[[1.0, 0.0]]]),
-            "loo_valid": torch.tensor([False]),
-        }
 
-        class DummyModel:
-            def build_leave_one_out_prototypes(self, loader, class_index):
-                return cache
 
-        runner = Runner.__new__(Runner)
-        runner.model_without_dp = DummyModel()
-        runner.device = torch.device("cpu")
-        with self.assertRaisesRegex(RuntimeError, "self-inclusive visual prototype fallback is forbidden"):
-            runner._build_incremental_bank(
-                [], torch.tensor([1]),
-                [{"image_proto": torch.tensor([[1.0, 0.0]]), "class_ids": [0]}],
-            )
-
-    def test_support_generalization_builds_loo_with_novel_ids_not_merged_ids(self):
+    def test_support_generalization_uses_novel_ids_not_merged_ids(self):
         support_features = torch.tensor([
             [0.0, 1.0], [0.0, 1.0], [-1.0, 0.0], [-1.0, 0.0],
         ])
         support_labels = torch.tensor([1, 1, 2, 2])
-        loo = torch.tensor([
-            [[0.0, 1.0], [-1.0, 0.0]],
-            [[0.0, 1.0], [-1.0, 0.0]],
-            [[0.0, 1.0], [-1.0, 0.0]],
-            [[0.0, 1.0], [-1.0, 0.0]],
-        ])
         test_features = torch.tensor([[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0]])
         test_labels = torch.tensor([0, 1, 2])
         bank = {
             "features": support_features,
             "labels": support_labels,
-            "novel_loo": loo,
             "global_full": torch.tensor([[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0]]),
             "global_ids": torch.tensor([0, 1, 2]),
             "old_class_count": 1,
@@ -342,7 +251,7 @@ class Session1DiagnosticsTests(unittest.TestCase):
             torch.tensor([0]), torch.tensor([1, 2]), logit_scale=10.0,
         )
         self.assertEqual(runner.received_class_ids.tolist(), [1, 2])
-        self.assertAlmostEqual(result["support_loo"]["novel_accuracy"], 1.0)
+        self.assertAlmostEqual(result["support_resubstitution"]["novel_accuracy"], 1.0)
         self.assertAlmostEqual(result["test"]["base_accuracy"], 1.0)
         self.assertAlmostEqual(result["test"]["novel_accuracy"], 1.0)
 
@@ -353,7 +262,7 @@ class Session1DiagnosticsTests(unittest.TestCase):
 
             def _build_incremental_bank(self, *args):
                 self.builder_called = True
-                raise AssertionError("The LOO bank must not be built with merged class IDs.")
+                raise AssertionError("The Support bank must not be built with merged class IDs.")
 
         runner = DummyRunner()
         with self.assertRaisesRegex(ValueError, "must match novel_ids exactly"):

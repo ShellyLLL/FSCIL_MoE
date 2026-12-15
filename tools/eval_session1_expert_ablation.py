@@ -221,6 +221,8 @@ def main():
     overrides = [
         "TRAINER.BiMC.CHECKPOINT.RESUME", args.session1,
         "TRAINER.BiMC.END_SESSION", "1",
+        # This ablation reproduces the archived B8/B9 run's calibration.
+        "TRAINER.BiMC.VISUAL_MOE.BILEVEL_CALIBRATION", "False",
     ]
     if args.device:
         overrides += ["DEVICE.DEVICE_NAME", args.device]
@@ -449,7 +451,7 @@ def main():
                 "auc_positive_class": "Novel; values near 0.5 indicate weak Base/Novel ranking separation.",
                 "patch_residual": "RMS of actual expert residual over patch tokens before subsequent Transformer blocks.",
                 "gradient_cosine": "Computed on newest expert/router parameters. The report includes the configured PD weight, CE+weighted-PD combined gradient, and the global clip coefficient used by training; no optimizer step is executed.",
-                "support_test_generalization": "Support queries use source-exclusive LOO novel prototypes; held-out test queries use the same full raw visual prototype bank. Support queries participated in optimization, so the gap is an overfitting indicator rather than an independent validation estimate.",
+                "support_test_generalization": "Support and test queries use the same full-Support visual prototype bank. Support queries participated in optimization, so the gap is an overfitting indicator rather than an independent validation estimate.",
                 "dropout_repeatability": "Repeated PD evaluations with newest expert in train mode.",
             },
         }

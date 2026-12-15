@@ -17,7 +17,7 @@ class ConfigSchemaTests(unittest.TestCase):
         runner=Runner.__new__(Runner)
         runner.cfg=cfg
         policy=runner._expansion_policy()
-        self.assertEqual(policy["version"],25)
+        self.assertEqual(policy["version"],29)
         self.assertEqual(policy["incremental"]["routing_preservation_weight"],1.0)
         self.assertEqual(policy["incremental"]["layer_feature_preservation_weight"],1.0)
 if __name__=="__main__": unittest.main()

@@ -64,7 +64,7 @@ TRAINER:
 
     CHECKPOINT:
       ENABLE: True
-      DIR: "checkpoints/fscil_ae_unified_v21"
+      DIR: "checkpoints/fscil_bimc"
       RESUME: ""
       SAVE_EVERY_SESSION: True
 

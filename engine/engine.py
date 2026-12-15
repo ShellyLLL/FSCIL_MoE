@@ -17,7 +17,11 @@ from torch.utils.data import DataLoader, Subset
 from tqdm import tqdm
 
 from datasets.data_manager import DatasetManager
-from models.bimc import BiMC, build_loo_cache_from_embeddings
+from models.bimc import BiMC, align_visual_centers, bilevel_prototypes, recover_visual_center
+from models.pcdmoe import (build_base_bank, capture_birth_targets, class_medians, fit_expert_template,
+                          metric_unit, new_expert_activation_loss, rd_responsibilities, replay_birth_loss, select_base_bank, select_shared_visual_metric, shared_visual_metric, session_scores, session_threshold,
+                          validate_birth_targets, load_class_heldout_recipe, base_transfer_objective,
+                          reset_validation_descriptors, global_anchor_objective, base_visual_geometry_loss)
 from utils.evaluator import AccuracyEvaluator
 
 
@@ -108,8 +112,15 @@ class Runner:
             for state in state_dict_list
             for cache in state.get("reference_cls_by_block", {}).values()
         )
-        total = base_prefix + final_anchor_prefix + final_anchor_targets + reference_cls
+        birth_targets = sum(
+            self._tensor_tree_nbytes(state.get("final_feature_anchors", {}).get("birth_targets"))
+            for state in state_dict_list
+        )
+        templates = self._tensor_tree_nbytes(state_dict_list[0].get("pcdmoe_expert_templates")) if state_dict_list else 0
+        total = base_prefix + final_anchor_prefix + final_anchor_targets + reference_cls + birth_targets + templates
         return {
+            "historical_birth_targets_bytes": birth_targets,
+            "expert_templates_bytes": templates,
             "base_reference_prefix_bytes": base_prefix,
             "historical_prefix_anchor_bytes": final_anchor_prefix,
             "historical_final_feature_bytes": final_anchor_targets,
@@ -256,6 +267,10 @@ class Runner:
     def _visual_moe_cfg(self):
         return self.cfg.TRAINER.BiMC.VISUAL_MOE
 
+    def _uses_bilevel_calibration(self):
+        trainer = getattr(getattr(getattr(self, "cfg", None), "TRAINER", None), "BiMC", None)
+        return bool(_cfg_value(getattr(trainer, "VISUAL_MOE", None), "BILEVEL_CALIBRATION", False))
+
     def _checkpoint_cfg(self):
         return getattr(self.cfg.TRAINER.BiMC, "CHECKPOINT", None)
 
@@ -271,8 +286,13 @@ class Runner:
                 "INCREMENTAL_DROPOUT must be 0 because incremental support-bank and query "
                 "features share deterministic eval-mode encoder semantics."
             )
-        return {
-            "version": 25,
+        option = self._pcdmoe()
+        policy = {
+            "version": 29,
+            "prototype_protocol": "full_support",
+            "base_lifecycle": "metric_then_semantic_then_rd_then_meta",
+            "rd_validation": "class_heldout_fresh_rd_initialization_false_trigger_budget",
+            "pd_definition": "session0_current_minus_session_t_current",
             "decision": "sequential_layerwise_expand_if_any_support_sample_min_historical_rd_z_exceeds_fixed_base_layer_threshold",
             "threshold_calibration": "base_source_exclusive_reference_holdout_max_of_per_sample_min_rd_z_per_layer",
             "session_statistic": "per_sample_minimum_historical_rd_z_then_session_any_trigger",
@@ -285,7 +305,7 @@ class Runner:
             "rd_calibration": "unweighted_deterministic_current_session_reference_errors",
             "router": "single_softmax_over_all_historical_and_new_experts_on_adapted_layer_input",
             "routing_preservation": "frozen_historical_conditional_router_distribution_invariant_plus_new_expert_mass_penalty",
-            "layer_feature_preservation": "newest_gated_residual_energy_on_historical_route_and_expert_input_anchors",
+            "layer_feature_preservation": "full_softmax_mixture_delta_against_pre_expansion_historical_residual",
             "feature_preservation": "frozen_prefix_replay_cosine_and_global_historical_prototype_accuracy_distillation_plus_hard_acceptance_gate",
             "historical_prototypes": "immutable_original_support_prototypes",
             "prototype_calibration": "topk_base_semantic_retrieval_with_fixed_alpha_selected_by_independent_configured_shot_query",
@@ -316,6 +336,7 @@ class Runner:
                 "anchor_batch_size": int(_cfg_value(moe, "FEATURE_SPACE_ANCHOR_BATCH_SIZE", 16)),
             },
             "incremental": {
+                "historical_ce_weight": float(_cfg_value(inc, "HISTORICAL_CE_WEIGHT", 0.0)),
                 "epochs": int(_cfg_value(inc, "EPOCHS", 6)),
                 "logit_scale": float(_cfg_value(inc, "LOGIT_SCALE", 100.0)),
                 "l2sp_weight": float(_cfg_value(inc, "L2SP_WEIGHT", 1e-4)),
@@ -347,6 +368,66 @@ class Runner:
                 "incremental_shot": int(_cfg_value(data, "NUM_INC_SHOT", -1)),
             },
         }
+        if option and any((
+            option.ROBUST_RD, option.META_EPISODES, option.BIRTH_ANCHORS, option.SEMANTIC_EPISODES,
+            _cfg_value(option, "BASE_BANK_REFINEMENT", False),
+        )):
+            if (option.META_EPISODES < 0 or not 0 <= option.RD_QUANTILE <= 1
+                    or not math.isfinite(option.ACTIVATION_WEIGHT) or option.ACTIVATION_WEIGHT < 0
+                    or any(not math.isfinite(rate) or rate <= 0
+                           for rate in (option.META_INNER_LR, option.META_OUTER_LR))):
+                raise ValueError("Invalid PC-DMoE training or calibration settings.")
+            policy["version"] = 29
+            policy["pcdmoe"] = dict(option)
+            if not float(_cfg_value(option, "BASE_VISUAL_GEOMETRY_WEIGHT", 0.0)):
+                policy["pcdmoe"].pop("BASE_VISUAL_GEOMETRY_WEIGHT", None)
+            if not bool(_cfg_value(option, "BASE_BANK_REFINEMENT", False)):
+                policy["pcdmoe"].pop("BASE_BANK_REFINEMENT", None)
+            else:
+                policy["base_prototype"] = "heldout_selected_regularized_cosine_bank"
+            if option.ROBUST_RD:
+                policy["decision"] = "sequential_layerwise_median_by_class_max_over_classes"
+                policy["threshold_calibration"] = "class_heldout_quantile_under_false_trigger_budget"
+                policy["session_statistic"] = "max_class_median_min_historical_rd_z"
+            if option.META_EPISODES:
+                policy["expert_initialization"] = "base_fomaml_layer_template"
+            if option.BIRTH_ANCHORS:
+                policy["layer_feature_preservation"] += "_and_fixed_birth_feature_and_route_replay"
+            if option.SEMANTIC_EPISODES:
+                policy["semantic_alpha_selection"] = "shot_matched_global_classifier_pseudo_sessions"
+        recipe = self._class_heldout_recipe()
+        if recipe is not None:
+            policy["class_heldout_recipe"] = recipe
+        return policy
+
+    def _class_heldout_recipe(self):
+        path = _cfg_value(self._pcdmoe(), "CLASS_HELDOUT_RECIPE", "")
+        if not path:
+            return None
+        recipe = load_class_heldout_recipe(path, int(self.cfg.DATASET.NUM_INC_SHOT),
+                                          self.data_manager.get_support_manifest(),
+                                          int(_cfg_value(self._pcdmoe(), "PROTOTYPE_VIEWS",1)))
+        settings = recipe["selected"]["calibration"]
+        moe = self._visual_moe_cfg()
+        if (not bool(_cfg_value(self._pcdmoe(), "PURE_VISUAL_BANK", False))
+                or int(moe.SEMANTIC_RETRIEVAL_TOP_K) != settings["top_k"]
+                or abs(float(moe.SEMANTIC_TEMPERATURE) - settings["temperature"]) > 1e-9
+                or settings["alpha"] > float(moe.SEMANTIC_CALIBRATION_MAX_ALPHA)):
+            raise ValueError("Classifier geometry/retrieval configuration differs from the frozen calibration recipe.")
+        return recipe
+
+    def _validate_frozen_calibration_resume(self, validation, calibrated_alpha, recipe):
+        expected_alpha=float(recipe["selected"]["calibration"]["alpha"])
+        if (validation.get("method") != "supervised_class_heldout_frozen_recipe"
+                or validation.get("recipe") != recipe
+                or validation.get("deployment_shot") != int(self.cfg.DATASET.NUM_INC_SHOT)
+                or not math.isfinite(calibrated_alpha)
+                or abs(calibrated_alpha-expected_alpha)>1e-6):
+            raise ValueError("Checkpoint frozen semantic calibration recipe, sources, shot or alpha does not match.")
+
+    def _pcdmoe(self):
+        trainer = _cfg_value(getattr(self, "cfg", None), "TRAINER", None)
+        return _cfg_value(_cfg_value(trainer, "BiMC", None), "PCDMOE", None)
 
     @staticmethod
     def _cpu_copy(value):
@@ -406,6 +487,8 @@ class Runner:
         if "image_proto" not in result:
             raise KeyError("Classifier state is missing calibrated visual prototypes.")
         result["class_index"] = result["class_ids"]
+        if dict_list[0].get("base_metric") is not None:
+            result["base_metric"] = dict_list[0]["base_metric"]
         return result
 
     @staticmethod
@@ -429,7 +512,7 @@ class Runner:
         if isinstance(batch, dict):
             raw = batch.get("source_ids", batch.get("source_id", batch.get("idx")))
         if raw is None:
-            raise KeyError("Incremental batch requires stable source_id for query-exclusive LOO training.")
+            raise KeyError("Incremental batch requires stable source_id for full-Support training.")
         source_ids = torch.as_tensor(raw, device=device).reshape(-1)
         if source_ids.numel() != expected_size:
             raise ValueError("Batch source ids must align with image batch size.")
@@ -497,6 +580,7 @@ class Runner:
                 "weight_sum": torch.zeros(adapter.num_experts),
                 "global_top1": torch.zeros(adapter.num_experts),
                 "base_conditional_top1": torch.zeros(adapter.base_expert_count),
+                "weighted_residual_energy": torch.zeros(adapter.num_experts),
                 "count": 0,
             }
             for block, adapter in adapters.items()
@@ -517,6 +601,8 @@ class Runner:
                 item["base_conditional_top1"] += F.one_hot(
                     base_conditional_top1, adapter.base_expert_count
                 ).sum(dim=0)
+                if "expert_residual_norms" in aux:
+                    item["weighted_residual_energy"] += aux["expert_residual_norms"].float().cpu().square() * weights.size(0)
                 item["count"] += weights.size(0)
         output = {}
         for block_idx, item in totals.items():
@@ -542,7 +628,14 @@ class Runner:
                         f"global_top1={global_top1:.3f}"
                     )
             print(f"=> [Router][{tag}][B{block_idx}] " + " | ".join(rows))
+            contributions = item["weighted_residual_energy"].sqrt()
+            contributions = contributions / contributions.sum().clamp_min(1e-12)
+            if current_task and adapter.expert_birth_sessions[-1] == int(current_task):
+                print(f"=> [Expert-Contribution][{tag}][B{block_idx}] "
+                      f"expert={adapter.num_experts - 1} gate_mean={means[-1]:.6f} "
+                      f"weighted_residual_share={contributions[-1]:.6f}")
             output[block_idx] = {
+                "weighted_residual_share": contributions,
                 "mean_weight": means,
                 "global_top1_usage": global_usage,
                 "base_conditional_top1_usage": base_conditional_usage,
@@ -608,14 +701,8 @@ class Runner:
         if missing:
             raise ValueError(f"Resume checkpoint is missing required fields: {missing}")
         schema = int(payload["schema_version"])
-        if schema != 43:
-            raise ValueError("Checkpoint predates unified-Softmax, sample-wise AE expansion, fixed semantic calibration and frozen-router preservation contract (schema 43).")
-        checkpoint_policy = payload.get("expansion_policy")
-        if checkpoint_policy != self._expansion_policy():
-            raise ValueError(
-                "Checkpoint expansion policy does not match the configured Session-level "
-                f"contract: {checkpoint_policy} versus {self._expansion_policy()}."
-            )
+        if schema != 44:
+            raise ValueError("Checkpoint must use full-Support prototypes and endpoint PD (schema 44).")
         if not isinstance(payload["model_state"], dict):
             raise TypeError("Resume checkpoint model_state must be a state_dict mapping.")
         if not isinstance(payload["task_states"], list):
@@ -643,10 +730,45 @@ class Runner:
                     )
                 base_source_to_class[source_id] = class_id
 
-        # The Base classifier is built only from the Base-train partition.
-        # Its semantic Support/Query sources must remain disjoint and are not
-        # valid provenance for Base prototypes or historical feature anchors.
+        # Historical feature anchors always use the Base-train partition.
+        # Pure visual classifier refitting can add reserved Base training
+        # sources after the separate class-heldout recipe has been frozen.
         self.data_manager.load_support_manifest(manifest)
+        # DatasetManager defers its manifest on resume. The frozen calibration
+        # recipe needs the checkpoint's validated sources to verify its binding.
+        checkpoint_policy = payload.get("expansion_policy")
+        configured_policy = self._expansion_policy()
+        override = _cfg_value(self._checkpoint_cfg(), "NEXT_SESSION_LOSS_OVERRIDE", "")
+        if override and isinstance(checkpoint_policy, dict):
+            fields = {
+                "HISTORICAL_CE_WEIGHT": ("incremental", "historical_ce_weight"),
+                "FEATURE_SPACE_PRESERVATION_WEIGHT": ("incremental", "feature_space_preservation_weight"),
+                "ROUTING_PRESERVATION_WEIGHT": ("incremental", "routing_preservation_weight"),
+                "LAYER_FEATURE_PRESERVATION_WEIGHT": ("incremental", "layer_feature_preservation_weight"),
+                "ACTIVATION_WEIGHT": ("pcdmoe", "ACTIVATION_WEIGHT"),
+            }
+            names = [name.strip() for name in override.split(",")]
+            if len(names) != len(set(names)) or any(name not in fields for name in names):
+                raise ValueError(f"Unsupported prospective loss override: {override}.")
+            checkpoint_policy = copy.deepcopy(checkpoint_policy)
+            changes = []
+            for name in names:
+                section, key = fields[name]
+                if key not in checkpoint_policy.get(section, {}) or key not in configured_policy.get(section, {}):
+                    raise ValueError(f"The checkpoint and run must both define {name}.")
+                prior_value = checkpoint_policy[section][key]
+                new_value = configured_policy[section][key]
+                checkpoint_policy[section][key] = new_value
+                if prior_value != new_value:
+                    changes.append(f"{name}: {prior_value} -> {new_value}")
+            if checkpoint_policy == configured_policy and changes:
+                print(f"=> [Resume-Loss-Override] Session={completed_session + 1} "
+                      + ", ".join(changes), flush=True)
+        if checkpoint_policy != configured_policy:
+            raise ValueError(
+                "Checkpoint expansion policy does not match the configured Session-level "
+                f"contract: {checkpoint_policy} versus {configured_policy}."
+            )
         support_shot = int(_cfg_value(
             self._visual_moe_cfg(), "SEMANTIC_CALIBRATION_SUPPORT_SHOT", 5
         ))
@@ -808,6 +930,19 @@ class Runner:
         for _, adapter in self._moe_adapters():
             adapter.freeze_all()
         self._assert_moe_frozen("checkpoint restore")
+        settings = self._pcdmoe()
+        if int(_cfg_value(settings, "META_EPISODES", 0)) > 0:
+            templates = payload["task_states"][0].get("pcdmoe_expert_templates")
+            adapters = dict(self._moe_adapters())
+            if not isinstance(templates, dict) or set(templates) != set(adapters):
+                raise ValueError("Checkpoint is missing the required per-layer expert templates.")
+            for block, adapter in adapters.items():
+                tensors = dict(adapter.experts[0].named_parameters())
+                template = templates[block]
+                if (not isinstance(template, dict) or template.keys() != tensors.keys()
+                        or any(not isinstance(v, torch.Tensor) or v.shape != tensors[k].shape
+                               or not torch.isfinite(v).all() for k, v in template.items())):
+                    raise ValueError(f"Invalid expert template for block {block}.")
         checkpoint_class_ids = []
         checkpoint_support_sources = set()
         checkpoint_anchor_sources = set()
@@ -830,6 +965,26 @@ class Runner:
             if session_index == 0:
                 if "semantic_calibration_alpha" not in state:
                     raise ValueError("Checkpoint Base state is missing its independent-Query semantic alpha.")
+                if bool(_cfg_value(settings, "BASE_BANK_REFINEMENT", False)):
+                    prior = state.get("base_visual_prior")
+                    if (not torch.is_tensor(prior) or prior.shape != state["image_proto"].shape
+                            or not torch.isfinite(prior).all() or not isinstance(state.get("base_bank_refinement"), dict)):
+                        raise ValueError("Checkpoint Base refinement is missing its visual prior or calibrated recipe.")
+                    metric = state.get("base_metric")
+                    if state["base_bank_refinement"].get("family") == "shared_visual":
+                        dim = prior.size(1)
+                        if (not isinstance(metric, dict) or metric.get("version") != 1
+                                or metric.get("matrix") is None or metric.get("center") is None
+                                or metric["matrix"].shape != (dim, dim) or metric["center"].shape != (dim,)
+                                or not torch.isfinite(metric["matrix"]).all()
+                                or not torch.isfinite(metric["center"]).all()):
+                            raise ValueError("Checkpoint shared visual metric is invalid.")
+                    elif state["base_bank_refinement"].get("family") == "whiten":
+                        dim = prior.size(1)
+                        if (not torch.is_tensor(metric) or metric.shape != (dim, dim)
+                                or not torch.isfinite(metric).all()
+                                or not torch.allclose(metric, metric.T, atol=1e-4)):
+                            raise ValueError("Checkpoint is missing a valid shared whitening metric.")
                 calibrated_alpha = float(state["semantic_calibration_alpha"])
                 if not np.isfinite(calibrated_alpha) or not 0.0 <= calibrated_alpha <= 1.0:
                     raise ValueError("Checkpoint Base semantic calibration alpha is invalid.")
@@ -841,7 +996,10 @@ class Runner:
                 raise ValueError(
                     f"Checkpoint session {session_index} class ids do not match the configured FSCIL split."
                 )
-            if session_index == 0:
+            if session_index == 0 and state.get("prototype_calibration") == "bimc":
+                if not self._uses_bilevel_calibration():
+                    raise ValueError("A BiMC Base checkpoint requires BILEVEL_CALIBRATION.")
+            elif session_index == 0:
                 validation = state.get("semantic_calibration_validation")
                 support_shot = int(_cfg_value(
                     self._visual_moe_cfg(), "SEMANTIC_CALIBRATION_SUPPORT_SHOT", 5
@@ -854,32 +1012,42 @@ class Runner:
                 ))
                 if not isinstance(validation, dict) or validation.get("available") is not True:
                     raise ValueError("Checkpoint Base semantic alpha lacks independent Support/Query evidence.")
-                if (int(validation.get("support_shot", -1)) != support_shot
-                        or int(validation.get("query_shot", -1)) != query_shot
-                        or int(validation.get("support_count", -1)) != support_shot * class_ids.numel()
-                        or int(validation.get("query_count", -1)) != query_shot * class_ids.numel()
-                        or int(validation.get("base_class_count", -1)) != class_ids.numel()):
-                    raise ValueError("Checkpoint Base semantic calibration evidence does not match the configured protocol.")
-                validation_accuracy = float(validation.get("validation_accuracy", float("nan")))
-                selected_alpha = float(validation.get("selected_alpha", float("nan")))
-                candidates = validation.get("candidate_results")
-                if (not np.isfinite(validation_accuracy) or not 0.0 <= validation_accuracy <= 1.0
-                        or not np.isfinite(selected_alpha) or abs(selected_alpha - calibrated_alpha) > 1e-6
-                        or not isinstance(candidates, list) or not candidates):
-                    raise ValueError("Checkpoint Base semantic calibration evidence is malformed.")
-                candidate_pairs = []
-                for candidate in candidates:
-                    candidate_alpha = float(candidate.get("alpha", float("nan")))
-                    candidate_accuracy = float(candidate.get("query_accuracy", float("nan")))
-                    if (not np.isfinite(candidate_alpha) or not 0.0 <= candidate_alpha <= max_alpha
-                            or not np.isfinite(candidate_accuracy) or not 0.0 <= candidate_accuracy <= 1.0):
-                        raise ValueError("Checkpoint Base semantic calibration candidate is invalid.")
-                    candidate_pairs.append((candidate_alpha, candidate_accuracy))
-                best_accuracy = max(value for _, value in candidate_pairs)
-                best_alpha = min(alpha for alpha, value in candidate_pairs if value >= best_accuracy - 1e-12)
-                if (abs(validation_accuracy - best_accuracy) > 1e-6
-                        or abs(selected_alpha - best_alpha) > 1e-6):
-                    raise ValueError("Checkpoint Base semantic alpha is not the best recorded independent-Query candidate.")
+                frozen_recipe = self._class_heldout_recipe()
+                if frozen_recipe is not None:
+                    self._validate_frozen_calibration_resume(validation,calibrated_alpha,frozen_recipe)
+                else:
+                    if (int(validation.get("support_shot", -1)) != support_shot
+                            or int(validation.get("query_shot", -1)) != query_shot
+                            or int(validation.get("support_count", -1)) != support_shot * class_ids.numel()
+                            or int(validation.get("query_count", -1)) != query_shot * class_ids.numel()
+                            or int(validation.get("base_class_count", -1)) != class_ids.numel()):
+                        raise ValueError("Checkpoint Base semantic calibration evidence does not match the configured protocol.")
+                    if (bool(_cfg_value(settings, "SEMANTIC_EPISODES", False))
+                            and validation.get("deployment_shot") != int(self.cfg.DATASET.NUM_INC_SHOT)):
+                        raise ValueError("Checkpoint semantic calibration uses a different deployment shot.")
+                    validation_accuracy = float(validation.get("validation_accuracy", float("nan")))
+                    selected_alpha = float(validation.get("selected_alpha", float("nan")))
+                    candidates = validation.get("candidate_results")
+                    if (not np.isfinite(validation_accuracy) or not 0.0 <= validation_accuracy <= 1.0
+                            or not np.isfinite(selected_alpha) or abs(selected_alpha - calibrated_alpha) > 1e-6
+                            or not isinstance(candidates, list) or not candidates):
+                        raise ValueError("Checkpoint Base semantic calibration evidence is malformed.")
+                    candidate_pairs = []
+                    for candidate in candidates:
+                        candidate_alpha = float(candidate.get("alpha", float("nan")))
+                        candidate_accuracy = float(candidate.get("query_accuracy", float("nan")))
+                        if (not np.isfinite(candidate_alpha) or not 0.0 <= candidate_alpha <= max_alpha
+                                or not np.isfinite(candidate_accuracy) or not 0.0 <= candidate_accuracy <= 1.0):
+                            raise ValueError("Checkpoint Base semantic calibration candidate is invalid.")
+                        candidate_pairs.append((candidate_alpha, candidate_accuracy))
+                    best_accuracy = max(value for _, value in candidate_pairs)
+                    best_alpha = min(alpha for alpha, value in candidate_pairs if value >= best_accuracy - 1e-12)
+                    if (abs(validation_accuracy - best_accuracy) > 1e-6
+                            or abs(selected_alpha - best_alpha) > 1e-6):
+                        raise ValueError("Checkpoint Base semantic alpha is not the best recorded independent-Query candidate.")
+            elif state.get("prototype_calibration") == "bimc":
+                if not self._uses_bilevel_calibration():
+                    raise ValueError("An incremental BiMC checkpoint requires BILEVEL_CALIBRATION.")
             else:
                 calibration_alpha = torch.as_tensor(
                     state.get("calibration_alpha"), dtype=torch.float32
@@ -887,17 +1055,22 @@ class Runner:
                 semantic_confidence = torch.as_tensor(
                     state.get("semantic_confidence"), dtype=torch.float32
                 ).reshape(-1)
+                deployed_alpha = float(state.get("deployment_prior_weight", calibrated_alpha))
+                if not math.isfinite(deployed_alpha) or not 0.0 <= deployed_alpha <= 1.0:
+                    raise ValueError(f"Checkpoint Session {session_index} has an invalid deployment prior weight.")
                 if (calibration_alpha.numel() != class_ids.numel()
                         or not torch.isfinite(calibration_alpha).all()
                         or (calibration_alpha < 0).any() or (calibration_alpha > 1).any()
                         or not torch.allclose(
                             calibration_alpha,
-                            torch.full_like(calibration_alpha, calibrated_alpha),
+                            torch.full_like(calibration_alpha, deployed_alpha),
                             rtol=0.0, atol=1e-6,
                         )):
+                    reference = ("its recorded deployment prior weight" if "deployment_prior_weight" in state
+                                 else "the Base independently validated fixed alpha")
                     raise ValueError(
                         f"Checkpoint incremental Session {session_index} calibration alpha "
-                        "does not match the Base independently validated fixed alpha."
+                        f"does not match {reference}."
                     )
                 if (semantic_confidence.numel() != class_ids.numel()
                         or not torch.isfinite(semantic_confidence).all()
@@ -929,8 +1102,15 @@ class Runner:
                 else session_support_source_to_class
             )
             support_count = torch.as_tensor(state["support_count"], dtype=torch.long).reshape(-1)
+            prototype_source_to_class = dict(state_source_to_class)
+            if session_index == 0 and bool(_cfg_value(settings, "PURE_VISUAL_BANK", False)):
+                for source_id in stored_semantic_split["support_source_ids"]:
+                    prototype_source_to_class[int(source_id)] = base_source_to_class[int(source_id)]
+                if bool(_cfg_value(settings, "BASE_FINAL_REFIT_FULL_SUPPORT", False)):
+                    for source_id in stored_semantic_split["query_source_ids"]:
+                        prototype_source_to_class[int(source_id)] = base_source_to_class[int(source_id)]
             expected_support_count = torch.as_tensor([
-                sum(1 for value in state_source_to_class.values() if int(value) == int(class_id))
+                sum(1 for value in prototype_source_to_class.values() if int(value) == int(class_id))
                 for class_id in class_ids.tolist()
             ], dtype=torch.long)
             if (support_count.numel() != class_ids.numel()
@@ -1007,6 +1187,9 @@ class Runner:
                 )
             checkpoint_support_sources.update(session_support_sources)
             feature_anchors = state["final_feature_anchors"]
+            if bool(_cfg_value(settings, "BIRTH_ANCHORS", False)):
+                validate_birth_targets(feature_anchors, list(self._moe_adapters()), session_index)
+
             if not isinstance(feature_anchors, dict):
                 raise ValueError(f"Checkpoint task state {session_index} has no final feature-space anchors.")
             prefix_tokens = torch.as_tensor(feature_anchors.get("prefix_tokens"))
@@ -1148,7 +1331,7 @@ class Runner:
         directory.mkdir(parents=True, exist_ok=True)
         topology = self.model_without_dp.export_moe_topology()
         payload = {
-            "schema_version": 43,
+            "schema_version": 44,
             "completed_session": int(completed_session),
             "base_reference_source_ids": list(self.base_reference_source_ids),
             "base_reference_cls_features": self._cpu_copy(self.base_reference_cls_features),
@@ -1513,14 +1696,14 @@ class Runner:
                 "source_ids": ref_sid[reference_mask].detach().cpu(),
             }
             with torch.no_grad():
-                fit_resp = torch.stack([
-                    adapter.expert_responsibility(fit_values, expert_id)
-                    for expert_id in range(adapter.num_experts)
-                ], dim=-1)
+                temperature = float(_cfg_value(self._pcdmoe(), "RD_RESPONSIBILITY_TEMPERATURE", 1.0))
+                fit_resp = rd_responsibilities(adapter, fit_values, temperature)
+                calibration_resp = rd_responsibilities(adapter, calibration_values, temperature)
             for expert_id in range(adapter.num_experts):
                 loss = self._train_descriptor(
                     adapter, expert_id, fit_values, epochs, fit_resp[:, expert_id],
-                    calibration_values=calibration_values, calibration_weights=None,
+                    calibration_values=calibration_values,
+                    calibration_weights=calibration_resp[:, expert_id],
                 )
                 descriptor = adapter.descriptors[expert_id]
                 if not descriptor.is_ready() or int(descriptor.error_count.item()) < 2:
@@ -1620,7 +1803,8 @@ class Runner:
         if not matches.any(dim=1).all():
             raise RuntimeError("Base reference accuracy anchor contains labels absent from Base prototypes.")
         targets = matches.long().argmax(-1)
-        predictions = (features @ prototypes.t()).argmax(-1)
+        metric = base_state.get("base_metric")
+        predictions = (metric_unit(features, metric) @ metric_unit(prototypes, metric).T).argmax(-1)
         accuracy = float(predictions.eq(targets).float().mean().item() * 100.0)
         if not np.isfinite(accuracy):
             raise FloatingPointError("Base reference accuracy anchor is non-finite.")
@@ -1629,8 +1813,18 @@ class Runner:
         return accuracy
 
     @torch.no_grad()
+    def _historical_entry_features(self, historical_states):
+        """Capture the same anchor rows before this Session can change the encoder."""
+        self.model.eval()
+        return [
+            self.model_without_dp.extract_img_feature_from_reference_prefix(
+                state["final_feature_anchors"]["prefix_tokens"].to(self.device)
+            ).detach().float()
+            for state in historical_states
+        ]
+
     @torch.no_grad()
-    def _historical_feature_anchor_diagnostics(self, historical_states):
+    def _historical_feature_anchor_diagnostics(self, historical_states, entry_features=None):
         """Measure every accepted Session's stored class anchors in the current encoder."""
         if not historical_states:
             return {"available": False, "reason": "no_historical_states"}
@@ -1664,7 +1858,14 @@ class Runner:
         global_class_ids = torch.cat(global_class_id_parts)
         if torch.unique(global_class_ids).numel() != global_class_ids.numel():
             raise ValueError("Historical classifier prototype banks contain duplicate class ids.")
-        global_prototypes = F.normalize(torch.cat(global_prototype_parts), dim=-1)
+        metric = historical_states[0].get("base_metric")
+        if self._uses_bilevel_calibration():
+            (_, centers, prompt, desc), base_visual = self._bilevel_history(historical_states, align=False)
+            metric = None
+            global_prototypes = self._bilevel_global_prototypes(
+                global_class_ids, centers, prompt, desc, len(base_visual), base_visual)
+        else:
+            global_prototypes = metric_unit(torch.cat(global_prototype_parts), metric)
 
         for state_index, state in enumerate(historical_states):
             anchors = state.get("final_feature_anchors")
@@ -1736,8 +1937,13 @@ class Runner:
                     f"Historical feature anchors for Session {session_id} contain labels outside its prototype bank."
                 )
             targets_index = matches.long().argmax(dim=-1)
-            baseline_predictions = (target @ global_prototypes.t()).argmax(dim=-1)
-            current_predictions = (current @ global_prototypes.t()).argmax(dim=-1)
+            accuracy_reference = target if entry_features is None else entry_features[state_index]
+            if accuracy_reference.shape != current.shape or not torch.isfinite(accuracy_reference).all():
+                raise RuntimeError(f"Historical accuracy reference does not align for Session {session_id}.")
+            baseline_predictions = (
+                metric_unit(accuracy_reference, metric) @ global_prototypes.T
+            ).argmax(dim=-1)
+            current_predictions = (metric_unit(current, metric) @ global_prototypes.T).argmax(dim=-1)
             baseline_accuracy = float(
                 baseline_predictions.eq(targets_index).float().mean().item() * 100.0
             )
@@ -1799,6 +2005,8 @@ class Runner:
             "class_prototype_cosine_mean": float(np.mean(class_cosines)),
             "class_prototype_cosine_min": float(min(class_cosines)),
             "sample_cosine_mean": float(np.mean(sample_cosines)),
+            "sample_cosine_median": float(np.median(sample_cosines)),
+            "sample_cosine_p05": float(np.quantile(sample_cosines, 0.05)),
             "sample_cosine_min": float(min(sample_cosines)),
             "historical_prototype_baseline_accuracy_mean": float(np.mean(baseline_accuracies)),
             "historical_prototype_current_accuracy_mean": float(np.mean(current_accuracies)),
@@ -1810,12 +2018,16 @@ class Runner:
             "within_target": within_cosine_target and within_accuracy_target,
             "per_session": per_session,
         }
+        result["accuracy_reference"] = "birth" if entry_features is None else "session_entry"
         print(
-            f"=> [Historical-Feature-Space] sessions={result['num_sessions']} "
+            f"=> [Historical-Feature-Space][{result['accuracy_reference']}] sessions={result['num_sessions']} "
             f"classes={result['num_classes']} anchors={result['num_anchors']} "
             f"class_cosine_mean={result['class_prototype_cosine_mean']:.6f} "
             f"class_cosine_min={result['class_prototype_cosine_min']:.6f} "
             f"sample_cosine_mean={result['sample_cosine_mean']:.6f} "
+            f"sample_cosine_median={result['sample_cosine_median']:.6f} "
+            f"sample_cosine_p05={result['sample_cosine_p05']:.6f} "
+            f"sample_cosine_min={result['sample_cosine_min']:.6f} "
             f"prototype_acc_drop={result['historical_prototype_accuracy_drop']:.2f}pp "
             f"within_target={result['within_target']}"
         )
@@ -1860,7 +2072,8 @@ class Runner:
         if not matches.any(dim=1).all():
             raise RuntimeError("Base reference contains labels absent from the Base classifier bank.")
         targets = matches.long().argmax(-1)
-        predictions = (F.normalize(features.float(), dim=-1) @ prototypes.t()).argmax(-1)
+        metric = base_state.get("base_metric")
+        predictions = (metric_unit(features, metric) @ metric_unit(prototypes, metric).T).argmax(-1)
         predicted_ids = base_ids[predictions]
         class_acc = {
             int(class_id): float(
@@ -1915,6 +2128,23 @@ class Runner:
         per_class = int(_cfg_value(visual_cfg, "FEATURE_SPACE_ANCHORS_PER_CLASS", 2))
         if per_class < 1:
             raise ValueError("FEATURE_SPACE_ANCHORS_PER_CLASS must be positive.")
+        dataset=getattr(loader,"dataset",None)
+        if (dataset is not None and len(dataset)>4096
+                and hasattr(dataset,"source_ids") and hasattr(dataset,"labels")):
+            # Select identical source identities before encoding; 30k Base
+            # prefixes would otherwise occupy many GB just to retain 120 rows.
+            labels=np.asarray(dataset.labels);sources=np.asarray(dataset.source_ids)
+            if len(np.unique(sources))!=len(sources):
+                raise ValueError("Feature-space anchor sources must be unique within a Session.")
+            chosen=[]
+            for cid in np.unique(labels):
+                rows=np.flatnonzero(labels==cid).tolist()
+                rows.sort(key=lambda row:hashlib.sha256(
+                    f"fscil-feature-anchor:{int(session_id)}:{int(cid)}:{int(sources[row])}".encode()).digest())
+                chosen.extend(rows[:per_class])
+            bounded=DataLoader(Subset(dataset,chosen),batch_size=loader.batch_size,shuffle=False,
+                               num_workers=loader.num_workers,pin_memory=loader.pin_memory)
+            return self._collect_final_feature_anchors(bounded,session_id)
         prefix_rows, feature_rows, label_rows, source_rows = [], [], [], []
         was_training = self.model.training
         self.model.eval()
@@ -1949,7 +2179,7 @@ class Runner:
             )
             selected.extend(ordered_rows[:per_class])
         selected = torch.as_tensor(selected, dtype=torch.long)
-        return {
+        record = {
             "session_id": int(session_id),
             "class_ids": torch.unique(labels, sorted=True).cpu(),
             "labels": labels[selected].clone(),
@@ -1958,6 +2188,10 @@ class Runner:
             "final_features": features[selected].contiguous().half(),
             "anchor_count": int(selected.numel()),
         }
+        if bool(_cfg_value(self._pcdmoe(), "BIRTH_ANCHORS", False)):
+            visual = self.model_without_dp.clip_model.visual
+            record["birth_targets"] = capture_birth_targets(visual, record["prefix_tokens"])
+        return record
 
     def _historical_feature_anchor_batches(self, old_states):
         anchors = [state["final_feature_anchors"] for state in old_states
@@ -2105,6 +2339,7 @@ class Runner:
                 "expert_var": torch.stack(expert_variances),
                 "anchor_source": "replayed_current_upstream_adapters",
                 "anchor_sample_count": int(targets.numel()),
+                "route_samples": route_values,
             }
 
         # Synthetic/legacy states without prefix caches retain the compact
@@ -2193,7 +2428,12 @@ class Runner:
         if available < 1:
             raise ValueError("Semantic retrieval requires at least one eligible Base class.")
         top_k = min(configured_top_k, available)
-        top_values, top_indices = torch.topk(similarity, k=top_k, dim=-1)
+        if bool(_cfg_value(self._pcdmoe(), "SEMANTIC_EPISODES", False)):
+            # Base rows are stored in ascending global class ID order.
+            top_indices = torch.argsort(similarity, dim=-1, descending=True, stable=True)[:, :top_k]
+            top_values = similarity.gather(1, top_indices)
+        else:
+            top_values, top_indices = torch.topk(similarity, k=top_k, dim=-1)
         weights = torch.softmax(top_values / temperature, dim=-1)
         retrieved = base_visual[top_indices]
         guided = F.normalize((weights.unsqueeze(-1) * retrieved).sum(dim=1), dim=-1)
@@ -2207,6 +2447,13 @@ class Runner:
     @torch.no_grad()
     def _calibrate_semantic_alpha(self, base_state, support_loader, query_loader):
         """Select one fixed alpha on Base-train-disjoint configured-shot Support/Query episodes."""
+        frozen_recipe = self._class_heldout_recipe()
+        if frozen_recipe is not None:
+            alpha = float(frozen_recipe["selected"]["calibration"]["alpha"])
+            print(f"=> [Semantic-Calibration][Class-Heldout-Frozen] alpha={alpha:.3f}", flush=True)
+            return alpha, {"available": True, "method": "supervised_class_heldout_frozen_recipe",
+                           "recipe": frozen_recipe, "deployment_shot": int(self.cfg.DATASET.NUM_INC_SHOT),
+                           "query_independent_of_base_pretraining": True}
         configured_max = float(_cfg_value(self._visual_moe_cfg(), "SEMANTIC_CALIBRATION_MAX_ALPHA", 0.5))
         support_shot = int(_cfg_value(self._visual_moe_cfg(), "SEMANTIC_CALIBRATION_SUPPORT_SHOT", 5))
         query_shot = int(_cfg_value(self._visual_moe_cfg(), "SEMANTIC_CALIBRATION_QUERY_SHOT", 5))
@@ -2244,8 +2491,13 @@ class Runner:
                 "Base semantic validation does not match the configured independent "
                 f"{support_shot}-shot Support / {query_shot}-query protocol."
             )
+        episodic = bool(_cfg_value(self._pcdmoe(), "SEMANTIC_EPISODES", False))
+        deployment_shot = int(self.cfg.DATASET.NUM_INC_SHOT) if episodic else support_shot
+        if not 1 <= deployment_shot <= support_shot:
+            raise ValueError("Reserved semantic Support cannot supply the deployed shot.")
         support_prototypes = F.normalize(torch.stack([
-            support_features[support_labels.eq(class_id)].mean(dim=0) for class_id in class_ids
+            support_features[support_labels.eq(class_id)][:deployment_shot].mean(dim=0)
+            for class_id in class_ids
         ]), dim=-1)
         base_visual = F.normalize(torch.as_tensor(base_state["image_proto"], device=self.device).float(), dim=-1)
         base_semantic = F.normalize(torch.as_tensor(base_state["description_proto"], device=self.device).float(), dim=-1)
@@ -2254,28 +2506,56 @@ class Runner:
                 or base_visual.size(1) != support_prototypes.size(1)):
             raise ValueError("Base visual and semantic prototype banks do not align with pseudo classes.")
         guided, confidence, _, _ = self._semantic_retrieval_prior(
-            base_semantic, base_semantic, base_visual,
+            base_semantic, base_semantic, base_state.get("base_visual_prior", base_visual),
             exclude_indices=torch.arange(class_ids.numel(), device=self.device),
         )
         matches = query_labels[:, None].eq(class_ids[None, :])
         if not matches.any(dim=1).all():
             raise ValueError("Pseudo-incremental Query labels do not map to Base classes.")
         targets = matches.long().argmax(dim=1)
+        episodes = []
+        if episodic:
+            width = int(self.cfg.DATASET.NUM_INC_CLS)
+            generator = torch.Generator().manual_seed(int(self.cfg.SEED))
+            for pseudo_novel in torch.randperm(class_ids.numel(), generator=generator).split(width):
+                pseudo_novel = pseudo_novel.sort().values.to(self.device)
+                keep = torch.ones(class_ids.numel(), dtype=torch.bool, device=self.device)
+                keep[pseudo_novel] = False
+                prior, _, _, _ = self._semantic_retrieval_prior(
+                    base_semantic[pseudo_novel], base_semantic[keep],
+                    base_state.get("base_visual_prior", base_visual)[keep],
+                )
+                episodes.append((pseudo_novel, prior))
         best_alpha, best_accuracy = 0.0, -1.0
         candidate_results = []
         for candidate in torch.linspace(0.0, configured_max, steps=11, device=self.device):
             alpha = float(candidate.item())
             calibrated = F.normalize((1.0 - alpha) * support_prototypes + alpha * guided, dim=-1)
-            accuracy = float((query_features @ calibrated.t()).argmax(dim=-1).eq(targets).float().mean().item())
+            if episodes:
+                correct = 0
+                for ids, prior in episodes:
+                    novel = F.normalize((1 - alpha) * support_prototypes[ids] + alpha * prior, dim=-1)
+                    bank = base_visual.index_copy(0, ids, novel)
+                    metric = base_state.get("base_metric")
+                    pred = (metric_unit(query_features, metric) @ metric_unit(bank, metric).T).argmax(dim=-1)
+                    correct += int(pred.eq(targets).sum())
+                accuracy = correct / (len(episodes) * targets.numel())
+            else:
+                metric = base_state.get("base_metric")
+                accuracy = float((metric_unit(query_features, metric) @ metric_unit(calibrated, metric).T
+                                  ).argmax(dim=-1).eq(targets).float().mean().item())
             candidate_results.append({"alpha": alpha, "query_accuracy": accuracy})
             if accuracy > best_accuracy + 1e-12:
                 best_alpha, best_accuracy = alpha, accuracy
         diagnostics = {
             "available": True,
-            "method": "independent_base_train_disjoint_configured_shot_support_query",
+            "method": ("independent_base_train_disjoint_configured_shot_support_query"
+                       if base_state.get("base_adapter_initialization") is None else "base_pseudo_query_pretrained_adapter"),
+            "query_independent_of_base_pretraining": base_state.get("base_adapter_initialization") is None,
             "selected_alpha": float(best_alpha),
             "validation_accuracy": float(best_accuracy),
             "support_shot": int(support_shot),
+            "deployment_shot": int(deployment_shot),
             "query_shot": int(query_shot),
             "support_count": int(support_features.size(0)),
             "query_count": int(query_features.size(0)),
@@ -2287,22 +2567,24 @@ class Runner:
             "retrieval_confidence_mean": float(confidence.mean().item()),
             "candidate_results": candidate_results,
         }
-        print(f"=> [Semantic-Calibration][Independent-Query] alpha={best_alpha:.3f} "
+        query_protocol = "Independent-Query" if diagnostics["query_independent_of_base_pretraining"] else "Base-Pseudo-Query"
+        print(f"=> [Semantic-Calibration][{query_protocol}] alpha={best_alpha:.3f} "
               f"accuracy={best_accuracy * 100.0:.2f}% "
               f"support={support_features.size(0)} query={query_features.size(0)}")
         return float(best_alpha), diagnostics
 
-    def _semantic_guided_visual_prototype_calibration(self, visual, semantic, support_count, old_states):
-        """Apply one Base-validated scalar alpha to each novel visual prototype."""
+    def _semantic_guided_visual_prototype_calibration(self, visual, semantic, support_count, old_states,
+                                                      *, deployment_prior_weight=None):
+        """Fuse Support with a fixed weight on the Base visual prior."""
         visual = F.normalize(torch.as_tensor(visual, device=self.device).float(), dim=-1)
         semantic = F.normalize(torch.as_tensor(semantic, device=self.device).float(), dim=-1)
         support_count = torch.as_tensor(support_count, device=self.device, dtype=torch.float32)
-        if visual.ndim not in (2, 3) or semantic.ndim != 2:
-            raise ValueError("Visual prototypes must be [C,D] or [N,C,D], semantic prototypes [C,D].")
+        if visual.ndim != 2 or semantic.ndim != 2:
+            raise ValueError("Visual and semantic prototypes must both be [C,D].")
         classes, dim = visual.shape[-2], visual.shape[-1]
         if semantic.shape != (classes, dim):
             raise ValueError("Novel visual and semantic prototypes must align.")
-        expected_shape = (classes,) if visual.ndim == 2 else (visual.size(0), classes)
+        expected_shape = (classes,)
         if support_count.shape != expected_shape or (support_count <= 0).any():
             raise ValueError("Support counts must be positive and aligned with visual prototype rows.")
         if not torch.isfinite(visual).all() or not torch.isfinite(semantic).all():
@@ -2313,7 +2595,9 @@ class Runner:
                 "semantic_confidence": torch.zeros(classes, device=self.device),
             }
         base = old_states[0]
-        base_visual = F.normalize(torch.as_tensor(base["image_proto"], device=self.device).float(), dim=-1)
+        base_visual = F.normalize(torch.as_tensor(
+            base.get("base_visual_prior", base["image_proto"]), device=self.device,
+        ).float(), dim=-1)
         base_semantic = F.normalize(torch.as_tensor(base["description_proto"], device=self.device).float(), dim=-1)
         if base_visual.ndim != 2 or base_semantic.shape != base_visual.shape or base_visual.size(1) != dim:
             raise ValueError("Base visual and semantic prototype banks must align.")
@@ -2322,11 +2606,10 @@ class Runner:
         )
         if "semantic_calibration_alpha" not in base:
             raise KeyError("Base state is missing the independently validated fixed semantic alpha.")
-        alpha = float(base["semantic_calibration_alpha"])
+        alpha = float(base["semantic_calibration_alpha"] if deployment_prior_weight is None
+                      else deployment_prior_weight)
         if not np.isfinite(alpha) or not 0.0 <= alpha <= 1.0:
             raise ValueError("The fixed Base semantic calibration alpha is invalid.")
-        if visual.ndim == 3:
-            guided = guided.unsqueeze(0)
         calibrated = F.normalize((1.0 - alpha) * visual + alpha * guided, dim=-1)
         if not torch.isfinite(calibrated).all() or (calibrated.norm(dim=-1) <= 1e-8).any():
             raise ValueError("Semantic-guided calibration produced invalid prototypes.")
@@ -2338,89 +2621,103 @@ class Runner:
             "retrieval_weights": retrieval_weights.detach(),
         }
 
-    def _build_incremental_bank(self, loader, class_index, old_states, semantic_proto=None):
-        """Build calibrated banks; source-exclusive LOO is training-only, not alpha validation."""
-        if not old_states:
-            raise ValueError("Incremental classification requires the Base classifier state.")
-        cache = self.model_without_dp.build_leave_one_out_prototypes(loader, class_index)
-        classes, labels = cache["classes"].to(self.device), cache["labels"].to(self.device)
-        sources, features = cache["source_ids"].to(self.device), cache["features"].to(self.device).float()
-        full_raw = F.normalize(torch.stack([features[labels.eq(cls)].mean(0) for cls in classes]), dim=-1)
-        loo_raw = F.normalize(cache["loo_visual_prototypes"].to(self.device).float(), dim=-1)
-        loo_valid = torch.as_tensor(cache["loo_valid"], device=self.device, dtype=torch.bool).reshape(-1)
-        for row in torch.nonzero(~loo_valid, as_tuple=False).flatten().tolist():
-            own_columns = torch.nonzero(classes.eq(labels[row]), as_tuple=False).flatten()
-            if own_columns.numel() != 1:
-                raise RuntimeError("One-shot LOO fallback cannot identify the query class column.")
-            loo_raw[row, int(own_columns.item())] = full_raw[int(own_columns.item())]
-        full_counts = torch.as_tensor([torch.unique(sources[labels.eq(cls)]).numel() for cls in classes.tolist()],
-                                      device=self.device, dtype=torch.float32)
-        loo_counts = torch.tensor([
-            [int(torch.unique(sources[labels.eq(cls) & sources.ne(source_id)]).numel())
-             for cls in classes.tolist()]
-            for source_id in sources.tolist()
-        ], device=self.device, dtype=torch.float32).clamp_min(1.0)
-        if semantic_proto is not None:
-            semantic_ids = torch.as_tensor(class_index, device=self.device, dtype=torch.long).reshape(-1)
-            semantic_proto = torch.as_tensor(semantic_proto, device=self.device).float()
-            if semantic_proto.ndim != 2 or semantic_proto.size(0) != semantic_ids.numel():
-                raise ValueError("Session semantic prototypes must align with class ids.")
-            row_map = {int(cid): i for i, cid in enumerate(semantic_ids.tolist())}
-            if set(row_map) != set(int(cid) for cid in classes.tolist()):
-                raise ValueError("Semantic class ids do not match the LOO visual bank.")
-            semantic = torch.stack([semantic_proto[row_map[int(cid)]] for cid in classes.tolist()])
-            novel_full, full_diag = self._semantic_guided_visual_prototype_calibration(full_raw, semantic, full_counts, old_states)
-            novel_loo, loo_diag = self._semantic_guided_visual_prototype_calibration(loo_raw, semantic, loo_counts, old_states)
 
-            # A 1-shot class has no source-exclusive visual prototype. Never
-            # substitute its own support feature: that makes the training
-            # query classify against a prototype containing the same source.
-            # Use the Base-retrieved semantic prior only for the missing
-            # class/query pair; full support prototypes remain unchanged for
-            # post-session inference on independent test images.
-            invalid_rows = torch.nonzero(~loo_valid, as_tuple=False).flatten()
-            if invalid_rows.numel():
-                base = old_states[0]
-                semantic_prior, _, _, _ = self._semantic_retrieval_prior(
-                    semantic,
-                    base["description_proto"],
-                    base["image_proto"],
+    @torch.no_grad()
+    def _bilevel_history(self, states, entry_features=None, *, align=True):
+        """Recover birth visual centers and derive the current bank without modifying states."""
+        base = states[0]
+        base_prior = base.get("base_visual_prior", base["image_proto"]).to(self.device)
+        if align and entry_features is None and states[-1].get("final_feature_anchors") is not None:
+            entry_features = self._historical_entry_features(states)
+        parts = []
+        for index, state in enumerate(states):
+            centers = state["image_proto"].to(self.device).float()
+            ids = torch.as_tensor(state["class_ids"], device=self.device, dtype=torch.long)
+            semantics = state["description_proto"].to(self.device)
+            if index == 0:
+                centers = base_prior
+            elif state.get("prototype_calibration") != "bimc":
+                # Recover the original visual center once per derived bank. The
+                # stored alpha and the exact legacy Base prior make this invertible.
+                prior, _, _, _ = self._semantic_retrieval_prior(
+                    semantics, base["description_proto"], base_prior)
+                centers = recover_visual_center(centers, prior, state["calibration_alpha"])
+            if align and entry_features is not None:
+                anchors = state["final_feature_anchors"]
+                centers = align_visual_centers(
+                    centers.float(), ids, anchors["labels"].to(self.device),
+                    anchors["final_features"].to(self.device), entry_features[index],
                 )
-                novel_loo = novel_loo.clone()
-                fallback_classes = []
-                for row in invalid_rows.tolist():
-                    own_columns = torch.nonzero(classes.eq(labels[row]), as_tuple=False).flatten()
-                    if own_columns.numel() != 1:
-                        raise RuntimeError("One-shot semantic fallback cannot identify its novel class column.")
-                    column = int(own_columns.item())
-                    novel_loo[row, column] = semantic_prior[column]
-                    fallback_classes.append(int(classes[column].item()))
-                loo_diag = dict(loo_diag or {})
-                loo_diag["one_shot_fallback"] = "source_exclusive_base_semantic_retrieval_prior"
-                loo_diag["one_shot_fallback_rows"] = int(invalid_rows.numel())
-                loo_diag["one_shot_fallback_classes"] = sorted(set(fallback_classes))
-        else:
-            if not bool(loo_valid.all().item()):
-                raise RuntimeError(
-                    "One-shot incremental training requires a Base semantic retrieval prior; "
-                    "self-inclusive visual prototype fallback is forbidden."
-                )
-            novel_full, novel_loo, full_diag, loo_diag = full_raw, loo_raw, None, None
-        old_visual, old_ids = [], []
-        for state in old_states:
-            old_visual.append(F.normalize(torch.as_tensor(state["image_proto"], device=self.device).float(), dim=-1))
-            old_ids.append(torch.as_tensor(state.get("class_ids", state.get("class_index")),
-                                           device=self.device, dtype=torch.long).reshape(-1))
-        old_visual, old_ids = torch.cat(old_visual), torch.cat(old_ids)
-        global_full, global_ids = torch.cat([old_visual, novel_full]), torch.cat([old_ids, classes])
-        if torch.unique(global_ids).numel() != global_ids.numel() or global_full.size(0) != global_ids.numel():
-            raise ValueError("Global visual prototype classifier has duplicate or misaligned class ids.")
-        return {"classes": classes, "features": features, "labels": labels, "source_ids": sources,
-                "novel_full": novel_full, "novel_loo": novel_loo,
-                "novel_full_raw": full_raw, "novel_loo_raw": loo_raw,
-                "novel_support_count": full_counts, "novel_loo_support_count": loo_counts,
-                "semantic_calibration_full": full_diag, "semantic_calibration_loo": loo_diag,
-                "global_full": global_full, "global_ids": global_ids, "old_class_count": old_ids.numel()}
+            parts.append((ids, centers, state["text_features"].to(self.device), semantics))
+        return tuple(torch.cat(columns) for columns in zip(*parts)), parts[0][1]
+
+    def _bilevel_global_prototypes(self, ids, visual, prompt, descriptions, base_count, base_visual):
+        moe = self._visual_moe_cfg()
+        novel = ~torch.isin(ids, ids[:base_count])
+        return bilevel_prototypes(
+            visual, prompt, descriptions, base_visual, novel,
+            visual_weight=float(moe.BILEVEL_VISUAL_WEIGHT), text_weight=float(moe.BILEVEL_TEXT_WEIGHT),
+            cross_modal_weight=float(self.cfg.DATASET.BETA), similarity_scale=float(moe.BILEVEL_SIMILARITY_SCALE),
+        )
+
+    @torch.no_grad()
+    def _bilevel_classifier(self, states):
+        (ids, visual, prompt, desc), base_visual = self._bilevel_history(states)
+        bank = self._bilevel_global_prototypes(ids, visual, prompt, desc, len(base_visual), base_visual)
+        print(f"=> [BiMC] classes={ids.numel()} base_classes={len(base_visual)} "
+              f"visual_weight={self._visual_moe_cfg().BILEVEL_VISUAL_WEIGHT} "
+              f"text_weight={self.cfg.DATASET.BETA} metric=cosine", flush=True)
+        return {"class_ids": ids, "image_proto": bank, "prototype_calibration": "bimc"}
+
+    def _build_incremental_bank(self, loader, class_index, old_states, semantic_proto=None, *,
+                                bilevel_context=None):
+        """Build one calibrated prototype per class using its complete Support."""
+        if not old_states:
+            raise ValueError("Incremental classification requires a Base classifier.")
+        cache = self.model_without_dp.build_support_prototypes(loader, class_index)
+        classes = cache["classes"].to(self.device)
+        raw = cache["visual_prototypes"].to(self.device).float()
+        counts = cache["support_count"].to(self.device).float()
+        novel, calibration = raw, None
+        if bilevel_context is not None:
+            (old_ids, visual, prompt, descriptions), base_visual, current_prompt = bilevel_context
+            semantic_ids = torch.as_tensor(class_index, device=self.device, dtype=torch.long)
+            rows = self._targets_to_columns(classes, {"class_ids": semantic_ids})
+            ids = torch.cat((old_ids, classes))
+            if ids.unique().numel() != ids.numel():
+                raise ValueError("Global prototype bank contains duplicate class IDs.")
+            bank = self._bilevel_global_prototypes(
+                ids, torch.cat((visual, raw)), torch.cat((prompt, current_prompt[rows])),
+                torch.cat((descriptions, semantic_proto[rows])), len(base_visual), base_visual,
+            )
+            return {"classes": classes, "features": cache["features"].to(self.device),
+                    "labels": cache["labels"].to(self.device), "source_ids": cache["source_ids"].to(self.device),
+                    "novel_full": bank[len(old_ids):], "novel_full_raw": raw, "novel_support_count": counts,
+                    "semantic_calibration_full": None, "global_full": bank, "global_ids": ids,
+                    "old_class_count": old_ids.numel(), "base_metric": None}
+        if semantic_proto is not None:
+            semantic_ids = torch.as_tensor(class_index, device=self.device, dtype=torch.long)
+            semantic = torch.as_tensor(semantic_proto, device=self.device).float()
+            matches = classes[:, None].eq(semantic_ids)
+            if semantic.ndim != 2 or semantic.size(0) != semantic_ids.numel() or not matches.sum(1).eq(1).all():
+                raise ValueError("Semantic rows must align with the Support classes.")
+            semantic = semantic[matches.long().argmax(1)]
+            novel, calibration = self._semantic_guided_visual_prototype_calibration(
+                raw, semantic, counts, old_states)
+        old_visual = torch.cat([F.normalize(state["image_proto"].to(self.device).float(), dim=-1)
+                                for state in old_states])
+        old_ids = torch.cat([torch.as_tensor(state.get("class_ids", state.get("class_index")),
+                                             device=self.device, dtype=torch.long) for state in old_states])
+        ids = torch.cat((old_ids, classes))
+        if ids.unique().numel() != ids.numel():
+            raise ValueError("Global prototype bank contains duplicate class IDs.")
+        return {"classes": classes, "features": cache["features"].to(self.device),
+                "labels": cache["labels"].to(self.device), "source_ids": cache["source_ids"].to(self.device),
+                "novel_full": novel, "novel_full_raw": raw, "novel_support_count": counts,
+                "semantic_calibration_full": calibration, "global_full": torch.cat((old_visual, novel)),
+                "global_ids": ids, "old_class_count": old_ids.numel(),
+                "base_metric": old_states[0].get("base_metric")}
+
 
     def _global_incremental_logits(
         self, images, labels, source_ids, bank, scale, expected_encoder_step=None,
@@ -2437,8 +2734,7 @@ class Runner:
         else:
             features = self.model_without_dp.extract_img_feature(images)
         features = F.normalize(features.float(), dim=-1)
-        prototypes = bank["global_full"].unsqueeze(0).expand(images.size(0), -1, -1).clone()
-        prototypes[:, int(bank["old_class_count"]):] = bank["novel_full"].unsqueeze(0)
+        prototypes = bank["global_full"]
         if source_ids is not None:
             source_ids = torch.as_tensor(source_ids, device=images.device).reshape(-1)
             if source_ids.numel() != images.size(0):
@@ -2455,20 +2751,334 @@ class Runner:
             ).reshape(-1)[rows]
             if not torch.equal(support_labels, labels.reshape(-1)):
                 raise ValueError(
-                    "Training query source ids and labels disagree with the LOO support bank."
+                    "Training query source ids and labels disagree with the Support bank."
                 )
-            own = self._targets_to_columns(labels, {"class_ids": bank["global_ids"]})
-            novel_loo = bank["novel_loo"][rows]
-            novel_columns = own - int(bank["old_class_count"])
-            if (novel_columns < 0).any():
-                raise RuntimeError("Incremental query target unexpectedly maps to an old class.")
-            prototypes[torch.arange(images.size(0), device=images.device), own] = novel_loo[
-                torch.arange(images.size(0), device=images.device), novel_columns
-            ]
-        logits = float(scale) * torch.einsum("bd,bcd->bc", features, prototypes)
+        metric = bank.get("base_metric")
+        logits = float(scale) * torch.einsum(
+            "bd,cd->bc", metric_unit(features, metric), metric_unit(prototypes, metric),
+        )
         return logits, self._targets_to_columns(labels, {"class_ids": bank["global_ids"]})
 
-    def train_base_task(self, task_stat, train_loader, extract_loader):
+
+    def _base_pcdmoe_thresholds(self, support_loader, query_loader, fit_loader):
+        """Validate RD quantiles with class-held-out Base descriptors."""
+        settings = self._pcdmoe()
+        if not bool(_cfg_value(settings, "ROBUST_RD", False)):
+            return {}
+        shot = int(self.cfg.DATASET.NUM_INC_SHOT)
+        way = int(self.cfg.DATASET.NUM_INC_CLS)
+        folds = int(settings.RD_CALIBRATION_FOLDS)
+        maximum_false_trigger = float(settings.RD_MAX_FALSE_TRIGGER_RATE)
+        if not 1 <= folds <= 10 or not 0 <= maximum_false_trigger <= 1:
+            raise ValueError("Invalid Base RD calibration folds or false-trigger budget.")
+        fit_map = self.model_without_dp.collect_blockwise_cls_features(fit_loader)
+        support_map = self.model_without_dp.collect_blockwise_cls_features(support_loader)
+        query_map = self.model_without_dp.collect_blockwise_cls_features(query_loader)
+        diagnostics = {}
+        devices = [torch.device(self.device).index or 0] if torch.device(self.device).type == "cuda" else []
+        with torch.random.fork_rng(devices=devices):
+            torch.manual_seed(int(self.cfg.SEED))
+            for block, adapter in self._moe_adapters():
+                train, support, query = fit_map[block], support_map[block], query_map[block]
+                x = train["cls_in"].to(self.device).float()
+                labels = train["labels"].to(self.device).long()
+                sx, sy = support["cls_in"].to(self.device).float(), support["labels"].to(self.device).long()
+                qx, qy = query["cls_in"].to(self.device).float(), query["labels"].to(self.device).long()
+                classes = labels.unique(sorted=True)
+                if classes.numel() < 2 * way or shot > min(int(sy.eq(c).sum()) for c in classes):
+                    raise ValueError("RD validation needs covered and class-held-out pseudo Sessions.")
+                order = classes[torch.randperm(classes.numel(), device=classes.device)]
+                candidates = {
+                    (quantile, margin): {"known": [], "novel": []}
+                    for quantile in (0.70, 0.80, 0.90, 0.95, 0.99)
+                    for margin in (0.0, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0)
+                }
+                for fold in range(folds):
+                    held = order.roll(fold * way)[:way]
+                    fit_mask = ~torch.isin(labels, held)
+                    covered = ~torch.isin(sy, held)
+                    clone = copy.deepcopy(adapter)
+                    if hasattr(clone, "descriptors"):
+                        reset_validation_descriptors(clone)
+                    clone.freeze_all()
+                    with torch.no_grad():
+                        temperature = float(_cfg_value(settings, "RD_RESPONSIBILITY_TEMPERATURE", 1.0))
+                        responsibilities = rd_responsibilities(clone, x[fit_mask], temperature)
+                        reference_responsibilities = rd_responsibilities(clone, sx[covered], temperature)
+                    for k in range(clone.num_experts):
+                        self._train_descriptor(
+                            clone, k, x[fit_mask],
+                            int(self.cfg.TRAINER.BiMC.OPTIM.BASE_DESCRIPTOR_EPOCHS),
+                            sample_weights=responsibilities[:, k],
+                            calibration_values=sx[covered],
+                            calibration_weights=reference_responsibilities[:, k],
+                        )
+                    with torch.no_grad():
+                        ref_scores = clone.descriptor_scores(sx, require_ready=True).min(1).values.float()
+                        eval_scores = clone.descriptor_scores(qx, require_ready=True).min(1).values.float()
+                        known_mask = ~torch.isin(qy, held)
+                        # Whole pseudo Sessions are class-balanced. Every
+                        # validation source remains outside descriptor fitting.
+                        known_session = session_scores(
+                            eval_scores[known_mask], qy[known_mask], shot, way, int(self.cfg.SEED))
+                        novel_session = float(class_medians(eval_scores[~known_mask], qy[~known_mask]).max())
+                        reference_sessions = session_scores(
+                            ref_scores[covered], sy[covered], shot, way, int(self.cfg.SEED))
+                        spread = max(float(reference_sessions.std(unbiased=False)), 1e-4)
+                        for (quantile, margin), record in candidates.items():
+                            threshold = float(reference_sessions.quantile(quantile, interpolation="higher"))
+                            threshold += margin * spread
+                            record["known"].extend((known_session > threshold).float().tolist())
+                            record["novel"].append(float(novel_session > threshold))
+                    del clone
+                results = []
+                for (quantile, margin), record in candidates.items():
+                    false_rate = float(np.mean(record["known"]))
+                    true_rate = float(np.mean(record["novel"]))
+                    results.append({"quantile": quantile, "margin_std": margin, "false_trigger_rate": false_rate,
+                                    "heldout_trigger_rate": true_rate})
+                feasible = [v for v in results if v["false_trigger_rate"] <= maximum_false_trigger]
+                if not feasible:
+                    raise RuntimeError(f"Block {block} RD calibration exceeded its false-trigger budget.")
+                selected = max(feasible, key=lambda v: (v["heldout_trigger_rate"],
+                                                        -v["false_trigger_rate"], -v["margin_std"], v["quantile"]))
+                with torch.no_grad():
+                    all_x, all_y = torch.cat((sx, qx)), torch.cat((sy, qy))
+                    scores = adapter.descriptor_scores(all_x, require_ready=True).min(1).values.float()
+                    deployed_sessions = session_scores(scores, all_y, shot, way, int(self.cfg.SEED))
+                    threshold = float(deployed_sessions.quantile(selected["quantile"], interpolation="higher"))
+                    threshold += selected["margin_std"] * max(float(deployed_sessions.std(unbiased=False)), 1e-4)
+                    adapter.set_expansion_threshold(threshold)
+                diagnostics[block] = {"threshold": threshold, "selected": selected,
+                                      "candidates": results, "class_holdout_folds": folds,
+                                      "detects_class_holdout": selected["heldout_trigger_rate"] > 0}
+                print(f"=> [RD-Calibration][B{block}] threshold={threshold:.5f} selected={selected}")
+        return diagnostics
+
+    @torch.no_grad()
+    def _base_episode_prefixes(self, loader, class_ids, prototype_views=1):
+        prefixes, targets = [], []
+        for batch in loader:
+            images, labels = self.parse_batch(batch)
+            prefix = self.model_without_dp.extract_reference_prefix_tokens(images)
+            if prototype_views == 2:
+                mirrored = self.model_without_dp.extract_reference_prefix_tokens(images.flip(-1))
+                prefix = torch.stack((prefix,mirrored),dim=1)
+            elif prototype_views != 1:
+                raise ValueError("Prototype views must be one canonical view or canonical plus horizontal mirror.")
+            prefixes.append(prefix.detach().cpu())
+            targets.append(labels.detach().cpu())
+        rows, labels = torch.cat(prefixes), torch.cat(targets)
+        return torch.stack([rows[labels.eq(class_id)] for class_id in class_ids.cpu()])
+
+    def _base_pcdmoe_templates(self, state, support_loader, query_loader):
+        settings = self._pcdmoe()
+        episodes = int(_cfg_value(settings, "META_EPISODES", 0))
+        if not episodes:
+            return
+        ids = state["class_ids"]
+        support = self._base_episode_prefixes(support_loader, ids,
+            int(_cfg_value(settings, "PROTOTYPE_VIEWS",1)))
+        query = self._base_episode_prefixes(query_loader, ids)
+        bank = F.normalize(state["image_proto"].detach().float(), dim=-1)
+        visual = self.model_without_dp.clip_model.visual
+        templates = {}
+        devices = [bank.device.index or 0] if bank.is_cuda else []
+        with torch.random.fork_rng(devices=devices):
+            for block, adapter in self._moe_adapters():
+                templates[block] = fit_expert_template(
+                    visual, block, adapter, support, query, bank,
+                    shot=int(self.cfg.DATASET.NUM_INC_SHOT), way=int(self.cfg.DATASET.NUM_INC_CLS),
+                    episodes=episodes, inner_lr=float(settings.META_INNER_LR),
+                    outer_lr=float(settings.META_OUTER_LR), seed=int(self.cfg.SEED),
+                    metric=state.get("base_metric"),
+                    inner_steps=int(settings.META_INNER_STEPS),
+                    old_query_weight=float(settings.META_OLD_QUERY_WEIGHT),
+                    semantic=(None if state.get("prototype_calibration") == "bimc" else
+                              F.normalize(state["description_proto"].to(self.device).float(), dim=-1)),
+                    visual_prior=F.normalize(state.get("base_visual_prior", state["image_proto"]).to(self.device).float(), dim=-1),
+                    alpha=float(state["semantic_calibration_alpha"]),
+                    temperature=float(self._visual_moe_cfg().SEMANTIC_TEMPERATURE),
+                    top_k=int(self._visual_moe_cfg().SEMANTIC_RETRIEVAL_TOP_K),
+                )
+        state["pcdmoe_expert_templates"] = templates
+
+    @torch.no_grad()
+    def _refine_base_bank(self, state, extract_loader, support_loader, query_loader):
+        use_bilevel = self._uses_bilevel_calibration()
+        if not use_bilevel and not bool(_cfg_value(self._pcdmoe(), "BASE_BANK_REFINEMENT", False)):
+            return
+        class_ids = state["class_ids"]
+        amp = torch.device(self.device).type == "cuda" and self.cfg.TRAINER.BiMC.PREC == "amp"
+
+        def collect(loader, mirror):
+            all_features, columns = [], []
+            for batch in loader:
+                images, labels = self.parse_batch(batch)
+                with torch.autocast(device_type=torch.device(self.device).type, enabled=amp):
+                    original = self.model_without_dp.extract_img_feature(images)
+                    mirrored = self.model_without_dp.extract_img_feature(images.flip(-1)) if mirror else None
+                features = F.normalize(original.float(), dim=-1)
+                if mirrored is not None:
+                    features = F.normalize(features + F.normalize(mirrored.float(), dim=-1), dim=-1)
+                all_features.append(features)
+                columns.append(self._targets_to_columns(labels, state))
+            return torch.cat(all_features), torch.cat(columns)
+
+        if not class_ids.numel():
+            raise ValueError("Base refinement requires a non-empty Base class bank.")
+        if use_bilevel:
+            mirror = self.model_without_dp._prototype_view_count() == 2
+            features, labels = collect(extract_loader, mirror=mirror)
+            if bool(_cfg_value(self._pcdmoe(), "BASE_FINAL_REFIT_FULL_SUPPORT", False)):
+                support, support_labels = collect(support_loader, mirror=mirror)
+                query, query_labels = collect(query_loader, mirror=mirror)
+                features = torch.cat((features, support, query))
+                labels = torch.cat((labels, support_labels, query_labels))
+            centers = F.normalize(torch.stack([features[labels == i].mean(0)
+                                               for i in range(class_ids.numel())]), dim=-1)
+            state["image_proto"] = centers
+            state["base_visual_prior"] = centers
+            state["base_bank_refinement"] = {"family": "mean", "metric": "cosine"}
+            state["prototype_calibration"] = "bimc"
+            state["support_count"] = torch.bincount(labels, minlength=class_ids.numel())
+            state["sample_cnt"] = len(labels)
+            self.model_without_dp.base_enhanced_visual_prototype = centers.detach().clone()
+            return
+        pure_visual = bool(_cfg_value(self._pcdmoe(), "PURE_VISUAL_BANK", False))
+        prototype_views = int(_cfg_value(self._pcdmoe(), "PROTOTYPE_VIEWS",1))
+        if prototype_views not in (1,2):
+            raise ValueError("PROTOTYPE_VIEWS must be 1 or 2.")
+        features, labels = collect(extract_loader, mirror=not pure_visual or prototype_views==2)
+        full_refit = bool(_cfg_value(self._pcdmoe(), "BASE_FINAL_REFIT_FULL_SUPPORT", False))
+        query, targets = collect(query_loader, mirror=pure_visual and full_refit and prototype_views==2)
+        text = F.normalize(state["text_features"].float(), dim=-1)
+        descriptions = F.normalize(state["description_proto"].float(), dim=-1)
+        if pure_visual:
+            support, support_labels = collect(support_loader, mirror=prototype_views==2)
+            frozen_recipe = self._class_heldout_recipe()
+            full_refit = bool(_cfg_value(self._pcdmoe(), "BASE_FINAL_REFIT_FULL_SUPPORT", False))
+            if full_refit and frozen_recipe is None:
+                raise ValueError("Full Base refit requires a frozen class-heldout calibration recipe.")
+            if frozen_recipe is None:
+                recipe = select_shared_visual_metric(
+                    features, labels, support, support_labels, query, targets,
+                    int(self.cfg.DATASET.NUM_INC_CLS), int(self.cfg.SEED))
+            else:
+                recipe = {**frozen_recipe["selected"], "family": "shared_visual",
+                          "semantics": "visual", "text_weight": 0.,
+                          "class_heldout_recipe_sha256": frozen_recipe["recipe_sha256"]}
+            fit_features = torch.cat((features, support))
+            fit_labels = torch.cat((labels, support_labels))
+            if full_refit:
+                fit_features = torch.cat((fit_features, query))
+                fit_labels = torch.cat((fit_labels, targets))
+                state["base_final_refit"] = {"classifier_sources": len(fit_labels),
+                    "calibration_frozen_before_refit": True, "uses_official_test": False,
+                    "episodic_support_query_disjoint": True,
+                    "episodic_query_disjoint_from_final_base_training": False}
+            metric = shared_visual_metric(fit_features, fit_labels, recipe["power"],
+                                          recipe["penalty"], recipe["centering"])
+            bank = F.normalize(torch.stack([
+                fit_features[fit_labels.eq(c)].mean(0) for c in range(len(class_ids))]), dim=-1)
+            state["base_visual_prior"] = bank.detach().clone()
+            state["image_proto"] = bank
+            state["base_metric"] = metric
+            state["support_count"] = torch.bincount(fit_labels, minlength=len(class_ids))
+            state["sample_cnt"] = len(fit_labels)
+            state["base_bank_refinement"] = recipe
+            self.model_without_dp.base_enhanced_visual_prototype = bank.detach().clone()
+            print(f"=> [Pure-Visual-Bank] fit_sources={len(fit_labels)} recipe={recipe}", flush=True)
+            return
+        recipe, score = select_base_bank(features, labels, query, targets, text, descriptions)
+        # Reserved Support and Query stay outside Base classifier fitting.
+        fit_features, fit_labels = features, labels
+        state["base_visual_prior"] = state["image_proto"].detach().clone()
+        bank, metric = build_base_bank(
+            fit_features, fit_labels, text if recipe["semantics"] == "text" else descriptions,
+            recipe["family"], recipe["penalty"], recipe["text_weight"],
+        )
+        state["image_proto"] = bank
+        state["base_metric"] = metric
+        self.model_without_dp.base_enhanced_visual_prototype = bank.detach().clone()
+        state["base_bank_refinement"] = {**recipe, "heldout_accuracy": score}
+        print(f"=> [Base-Bank] heldout_accuracy={100 * score:.2f}% fit_sources={fit_labels.numel()} {recipe}")
+
+    def _initialize_base_adapters(self, checkpoint):
+        """Import audited Base functional parameters into the current architecture."""
+        path = Path(checkpoint)
+        payload = torch.load(path, map_location="cpu", weights_only=False)
+        if (payload.get("completed_session") != 0
+                or payload.get("support_manifest") != self.data_manager.get_support_manifest()):
+            raise ValueError("Adapter initialization requires a matching completed Base training manifest.")
+        source = payload["model_state"]
+        current = self.model_without_dp.state_dict()
+        for key, value in current.items():
+            if "moe_adapter" not in key:
+                if key not in source or not torch.equal(value.detach().cpu().float(), source[key].float()):
+                    raise ValueError(f"Frozen CLIP differs in the initialization checkpoint at {key}.")
+        copied = []
+        for key, value in current.items():
+            if "moe_adapter" in key and any(part in key for part in (
+                    ".experts.", ".router.", ".layer_norm.", ".residual_scale")):
+                incoming = source.get(key)
+                if incoming is None or incoming.shape != value.shape or not torch.isfinite(incoming).all():
+                    raise ValueError(f"Base functional parameter is incompatible at {key}.")
+                current[key] = incoming.to(dtype=value.dtype)
+                copied.append(key)
+        if not copied:
+            raise ValueError("No compatible Base functional parameters were found.")
+        self.model_without_dp.load_state_dict(current, strict=True)
+        for _, adapter in self._moe_adapters():
+            adapter.freeze_all()
+        digest = hashlib.sha256()
+        with path.open("rb") as file:
+            for chunk in iter(lambda: file.read(1024 * 1024), b""):
+                digest.update(chunk)
+        print(f"=> [Audited-Base-Adapter-Init] functional_tensors={len(copied)} frozen_CLIP_identical=True", flush=True)
+        return {"path": str(path), "sha256": digest.hexdigest(), "functional_tensor_count": len(copied),
+                "pseudo_query_independent_of_pretraining": False}
+
+    def _reuse_matched_base(self, checkpoint):
+        """Reuse the completed Base of a paired run before applying candidate calibration."""
+        path = Path(checkpoint)
+        data = torch.load(path, map_location="cpu", weights_only=False)
+        if (data.get("schema_version") not in (43, 44) or data.get("completed_session") != 0
+                or data.get("support_manifest") != self.data_manager.get_support_manifest()
+                or data.get("base_semantic_validation_split") != self.base_semantic_validation_split):
+            raise ValueError("Base initialization requires a paired, completed Session 0 checkpoint.")
+        from yacs.config import CfgNode
+
+        saved = CfgNode.load_cfg(data["config"])
+        old = saved.TRAINER.BiMC
+        active = CfgNode.load_cfg(self.cfg.dump()).TRAINER.BiMC
+        if (saved.SEED != self.cfg.SEED or saved.MODEL != self.cfg.MODEL
+                or saved.DATALOADER != self.cfg.DATALOADER
+                or any(
+                    saved.DATASET[key] != self.cfg.DATASET[key] for key in saved.DATASET
+                    if key != "SUPPORT_MANIFEST_PATH"
+                )
+                or any(old.VISUAL_MOE[key] != active.VISUAL_MOE[key] for key in old.VISUAL_MOE
+                       if key not in ("INCREMENTAL_GATE_BIAS_INIT", "INCREMENTAL_DROPOUT"))
+                or any(old[key] != active[key] for key in (
+                    "OPTIM", "LOSS", "PREC", "FREEZE_VISUAL_BACKBONE", "FREEZE_TEXT_ENCODER",
+                ))):
+            raise ValueError("Base initialization differs in training or data configuration.")
+        if self.model_without_dp.export_moe_topology().keys() != data["moe_topology"].keys():
+            raise ValueError("Base checkpoint MoE layers do not match the current model.")
+        self.model_without_dp.load_state_dict(data["model_state"], strict=True)
+        for _, adapter in self._moe_adapters():
+            adapter.freeze_all()
+            adapter.assert_descriptors_ready()
+        for key in ("base_reference_source_ids", "base_reference_cls_features",
+                    "base_reference_prefix_cache", "base_reference_feature_prototypes",
+                    "base_reference_class_ids", "base_reference_accuracy_baseline"):
+            setattr(self, key, data[key])
+        self._restore_rng_state(data["rng_state"])
+        print(f"=> [Paired Base] reused frozen Base training and RD statistics from {path}")
+        return data["task_states"][0].get("base_adapter_initialization")
+
+    def train_base_task(self, task_stat, train_loader, extract_loader, rd_train_loader=None):
         self._assert_pretrained_encoder_frozen("Base-session training")
         self._assert_inference_masks_clear("Base-session training")
         optim_cfg = self.cfg.TRAINER.BiMC.OPTIM
@@ -2477,24 +3087,64 @@ class Runner:
         ce_weight = float(_cfg_value(loss_cfg, "CE_WEIGHT", 1.0))
         lb_weight = float(_cfg_value(loss_cfg, "LB_WEIGHT", 0.01))
         num_experts = int(_cfg_value(self._visual_moe_cfg(), "NUM_BASE_EXPERTS", 4))
+        transfer = bool(_cfg_value(self._pcdmoe(), "BASE_TRANSFER_ENABLE", False))
+        geometry_weight = float(_cfg_value(self._pcdmoe(), "BASE_VISUAL_GEOMETRY_WEIGHT", 0.0))
+        if not math.isfinite(geometry_weight) or geometry_weight < 0 or (geometry_weight and not transfer):
+            raise ValueError("Base visual geometry requires Base transfer and a finite non-negative weight.")
+        groups = semantics = None
+        if transfer:
+            from sklearn.cluster import KMeans
+            semantics = F.normalize(task_stat["text_features"].float()
+                                    + task_stat["description_proto"].float(), dim=-1)
+            assignments = KMeans(n_clusters=num_experts, n_init=10, random_state=int(self.cfg.SEED)
+                                 ).fit_predict(task_stat["description_proto"].float().cpu().numpy())
+            groups = torch.as_tensor(assignments,device=self.device,dtype=torch.long)
+        amp = transfer and torch.device(self.device).type == "cuda" and self.cfg.TRAINER.BiMC.PREC == "amp"
+        scaler = torch.amp.GradScaler("cuda", enabled=amp, init_scale=128.)
         optimizer = self.build_base_optimizer()
-        scheduler = CosineAnnealingLR(optimizer, T_max=max(1, epochs))
+        horizon = int(_cfg_value(self._pcdmoe(), "BASE_TRANSFER_SCHEDULE_EPOCHS", epochs)) if transfer else epochs
+        if horizon < epochs:
+            raise ValueError("Base learning-rate horizon must cover every training epoch.")
+        scheduler = CosineAnnealingLR(optimizer, T_max=max(1, horizon))
         print(f"\n========== Start Unified Base MoE Training ({epochs} epochs) ==========")
         for epoch in range(epochs):
             self.model.train()
-            totals = {"loss": 0.0, "ce": 0.0, "lb": 0.0, "n": 0}
+            totals = {"loss": 0.0, "ce": 0.0, "lb": 0.0, "kd": 0.0, "routing": 0.0, "geometry": 0.0, "n": 0}
             for batch in tqdm(train_loader, desc=f"Base Epoch {epoch + 1}/{epochs}"):
                 images, labels = self.parse_batch(batch)
                 targets = self._targets_to_columns(labels, task_stat)
                 optimizer.zero_grad(set_to_none=True)
-                logits, img_feat, moe_aux = self.model_without_dp.forward_train(images, task_stat)
-                loss_ce = F.cross_entropy(logits, targets)
-                loss_lb = compute_load_balance_loss(moe_aux, num_experts).to(images.device)
-                loss = ce_weight * loss_ce + lb_weight * loss_lb
-                loss.backward()
+                with torch.autocast(device_type=torch.device(self.device).type, enabled=amp):
+                    if transfer:
+                        features, moe_aux, reference = self.model_without_dp.extract_img_feature_train(
+                            images, return_reference=True)
+                        objective, parts = base_transfer_objective(
+                            features, reference, task_stat["reference_image_proto"], semantics,
+                            targets, moe_aux, groups,
+                            text_weight=float(self._pcdmoe().BASE_TRANSFER_TEXT_WEIGHT),
+                            kd_weight=float(self._pcdmoe().BASE_TRANSFER_KD_WEIGHT),
+                            routing_weight=float(self._pcdmoe().BASE_TRANSFER_ROUTING_WEIGHT))
+                        loss_ce = parts["ce"]
+                        totals["kd"] += float(parts["kd"].detach())
+                        totals["routing"] += float(parts["routing"].detach())
+                    else:
+                        logits, img_feat, moe_aux = self.model_without_dp.forward_train(images, task_stat)
+                        loss_ce = objective = F.cross_entropy(logits, targets)
+                    loss_lb = compute_load_balance_loss(moe_aux, num_experts).to(images.device)
+                    loss = ce_weight * objective + lb_weight * loss_lb
+                if geometry_weight:
+                    geometry = base_visual_geometry_loss(features, reference)
+                    loss = loss + geometry_weight * geometry
+                    totals["geometry"] += float(geometry.detach())
+                if not torch.isfinite(loss):
+                    raise FloatingPointError("Non-finite Base training objective.")
+                scaler.scale(loss).backward()
+                scaler.unscale_(optimizer)
                 torch.nn.utils.clip_grad_norm_(
-                    [p for p in self.model_without_dp.parameters() if p.requires_grad], 1.0)
-                optimizer.step()
+                    [p for p in self.model_without_dp.parameters() if p.requires_grad], 1.0,
+                    error_if_nonfinite=not amp)
+                scaler.step(optimizer)
+                scaler.update()
                 totals["loss"] += float(loss.item())
                 totals["ce"] += float(loss_ce.item())
                 totals["lb"] += float(loss_lb.item())
@@ -2502,10 +3152,12 @@ class Runner:
             scheduler.step()
             n = max(1, totals["n"])
             print(f"=> [Base][{epoch+1}/{epochs}] loss={totals['loss']/n:.4f} "
-                  f"ce={totals['ce']/n:.4f} lb={totals['lb']/n:.4f}")
+                  f"ce={totals['ce']/n:.4f} lb={totals['lb']/n:.4f} "
+                  f"kd={totals['kd']/n:.4f} routing={totals['routing']/n:.4f} "
+                  f"visual_geometry={totals['geometry']/n:.4f}")
         for _, adapter in self._moe_adapters():
             adapter.freeze_all()
-        self._train_base_descriptors(train_loader, extract_loader)
+        self._train_base_descriptors(rd_train_loader if rd_train_loader is not None else train_loader, extract_loader)
 
     def train_incremental_task(self, task_id, train_loader, extract_loader, class_index,
                                current_class_name, old_states):
@@ -2525,14 +3177,25 @@ class Runner:
             ))
         try:
             semantic_proto = self._build_session_semantic_prototype(current_class_name, class_index)
+            use_admission = bool(_cfg_value(self._pcdmoe(), "ROBUST_RD", False))
+            use_bilevel = self._uses_bilevel_calibration()
+            entry_features = self._historical_entry_features(old_states) if use_admission or use_bilevel else None
+            options = {"historical_entry_features": entry_features} if use_admission else {}
+            if use_bilevel:
+                with torch.no_grad():
+                    prompt, _ = self.model_without_dp.inference_text_feature(
+                        current_class_name, self.model_without_dp.template, int(class_index[0]))
+                    history, base_visual = self._bilevel_history(old_states, entry_features)
+                options["bilevel_context"] = history, base_visual, prompt
             result = self._train_incremental_task_impl(
                 task_id, train_loader, extract_loader, class_index,
-                current_class_name, old_states, semantic_proto,
+                current_class_name, old_states, semantic_proto, **options,
             )
-            # A successful optimizer run is not sufficient: the deployed
-            # encoder must remain inside the Base feature-space trust region.
             feature_check = self._base_reference_feature_diagnostics(old_states[0])
-            historical_feature_check = self._historical_feature_anchor_diagnostics(old_states)
+            historical_feature_check = (
+                self._historical_feature_anchor_diagnostics(old_states, entry_features=entry_features)
+                if use_admission else self._historical_feature_anchor_diagnostics(old_states)
+            )
             production_data_protocol = hasattr(self, "data_manager") and callable(
                 getattr(self.data_manager, "get_base_source_dataloader", None)
             )
@@ -2545,7 +3208,8 @@ class Runner:
                     "Session diagnostics failed: historical class feature-anchor measurement is unavailable: "
                     f"{historical_feature_check.get('reason', 'unknown')}."
                 )
-            if production_data_protocol and not feature_check.get("within_target", False):
+            hard_admission = bool(_cfg_value(self._visual_moe_cfg(), "FEATURE_SPACE_HARD_ADMISSION", True))
+            if production_data_protocol and hard_admission and not feature_check.get("within_target", False):
                 raise RuntimeError(
                     "Session rejected: Base feature-space acceptance failed: "
                     f"cosine_min={feature_check.get('prototype_cosine_min')}, "
@@ -2553,7 +3217,7 @@ class Runner:
                     f"targets=({feature_check.get('minimum_cosine_target')}, "
                     f"{feature_check.get('max_accuracy_drop')} pp)."
                 )
-            if production_data_protocol and not historical_feature_check.get("within_target", False):
+            if production_data_protocol and hard_admission and not historical_feature_check.get("within_target", False):
                 raise RuntimeError(
                     "Session rejected: historical feature-anchor drift exceeded the configured cosine target: "
                     f"minimum_cosine={historical_feature_check.get('class_prototype_cosine_min')}, "
@@ -2562,10 +3226,8 @@ class Runner:
                     f"{historical_feature_check.get('historical_prototype_accuracy_drop')} pp, "
                     f"maximum_allowed_drop={historical_feature_check.get('max_accuracy_drop')} pp."
                 )
-            # Historical visual prototypes remain immutable. Only the current
-            # Session's novel prototypes are built and semantically calibrated.
-            # Prototype construction and compact feature-anchor capture are
-            # part of the same Session transaction, not post-commit side effects.
+            # Keep historical birth centers immutable. Capture the new centers
+            # and their feature anchors before building the global classifier.
             result["task_state"] = self._build_and_refine_task_state(
                 current_class_name, extract_loader, class_index, old_states,
                 semantic_proto=semantic_proto, session_id=int(task_id),
@@ -2591,6 +3253,42 @@ class Runner:
             for name, module in self.model.named_modules():
                 module.training = training_modes.get(name, False)
             raise
+
+    @torch.no_grad()
+    def _admit_incremental_expert(self, block_idx, adapter, old_states, entry_features=None):
+        """Back off only the candidate router bias before admitting its layer."""
+        bias = adapter.router.columns[-1].bias
+        learned = bias.detach().clone()
+        trials = []
+        for reduction in (0.0, 0.7, 1.4, 2.1, 2.8):
+            bias.copy_(learned - reduction)
+            base = self._base_reference_feature_diagnostics(old_states[0])
+            if not base.get("available", False):
+                raise RuntimeError("Candidate admission requires the Base feature-space cache.")
+            history = None
+            if base["within_target"]:
+                history = (
+                    self._historical_feature_anchor_diagnostics(old_states, entry_features=entry_features)
+                    if entry_features is not None else self._historical_feature_anchor_diagnostics(old_states)
+                )
+                if not history.get("available", False):
+                    raise RuntimeError("Candidate admission requires the historical feature cache.")
+            trial = {
+                "bias_reduction": reduction,
+                "base_accuracy_drop": base["base_reference_accuracy_drop"],
+                "base_cosine_min": base["prototype_cosine_min"],
+                "historical_within_target": None if history is None else history["within_target"],
+            }
+            trials.append(trial)
+            if history is not None and history["within_target"]:
+                print(f"=> [Expert-Admission][B{block_idx}] accepted bias_reduction={reduction:.1f}")
+                return {"accepted": True, "trials": trials}
+
+        # Adding the candidate left all historical columns, experts and RDs
+        # frozen. Removing its paired modules recovers the pre-proposal pool.
+        adapter.remove_newest_expert()
+        print(f"=> [Expert-Admission][B{block_idx}] rejected; reusing frozen pool")
+        return {"accepted": False, "trials": trials}
 
     def _train_reused_router(self, block_idx, reference_features):
         """Reuse an adequate deployed expert pool without mutating historical parameters."""
@@ -2660,7 +3358,8 @@ class Runner:
         return fit_mask, reference_mask, one_shot_classes
 
     def _train_incremental_task_impl(self, task_id, train_loader, extract_loader, class_index,
-                                      current_class_name, old_states, semantic_proto=None):
+                                      current_class_name, old_states, semantic_proto=None,
+                                      historical_entry_features=None, bilevel_context=None):
         """Process insertion blocks shallow-to-deep with an isolated train/freeze cycle per layer."""
         optim_cfg = self.cfg.TRAINER.BiMC.OPTIM
         inc_cfg = self.cfg.TRAINER.BiMC.INCREMENTAL
@@ -2681,17 +3380,18 @@ class Runner:
             inc_cfg, "LAYER_FEATURE_PRESERVATION_WEIGHT", 1.0
         ))
         weight_decay = float(_cfg_value(optim_cfg, "WEIGHT_DECAY", 1e-4))
+        historical_ce_weight = float(_cfg_value(inc_cfg, "HISTORICAL_CE_WEIGHT", 0.0))
         if epochs < 1 or descriptor_epochs < 1:
             raise ValueError("Incremental expert and independent RD epochs must be positive.")
         if any(not np.isfinite(value) or value < 0 for value in (
             l2sp_weight, feature_preservation_weight, routing_preservation_weight,
-            layer_feature_preservation_weight, weight_decay
+            layer_feature_preservation_weight, weight_decay, historical_ce_weight
         )):
             raise ValueError(
                 "Incremental L2-SP, feature preservation, routing preservation, layer feature preservation, "
                 "and weight decay must be finite and non-negative."
             )
-        if feature_preservation_weight > 0:
+        if feature_preservation_weight > 0 or historical_ce_weight > 0:
             old_prefix_tokens, old_final_features, anchor_batch_size = (
                 self._historical_feature_anchor_batches(old_states)
             )
@@ -2700,6 +3400,12 @@ class Runner:
         else:
             old_prefix_tokens = old_final_features = None
             anchor_batch_size = 0
+        old_anchor_labels = None
+        if historical_ce_weight > 0:
+            old_anchor_labels = torch.cat([state["final_feature_anchors"]["labels"] for state in old_states
+                                          if state.get("final_feature_anchors") is not None]).to(self.device)
+            if old_anchor_labels.numel() != old_prefix_tokens.size(0):
+                raise ValueError("Historical classifier replay labels do not align with cached prefixes.")
 
         for _, adapter in self._moe_adapters():
             adapter.freeze_all()
@@ -2807,6 +3513,10 @@ class Runner:
                 processed_blocks.append(block_idx)
                 continue
 
+            if bilevel_context is not None and expanded:
+                _, _, current_prompt = bilevel_context
+                historical_bank, base_visual = self._bilevel_history(old_states)
+                bilevel_context = historical_bank, base_visual, current_prompt
             anchor_id = int(decision.anchor_expert_id)
             historical_anchor_sets = self._all_old_anchor_sets(old_states, block_idx)
             if any(historical_anchor_sets[key] is None for key in (
@@ -2831,10 +3541,29 @@ class Runner:
                 for name in anchor_parameters
             )):
                 raise RuntimeError("New expert failed exact nearest-historical parameter migration.")
+            settings = self._pcdmoe()
+            if int(_cfg_value(settings, "META_EPISODES", 0)) > 0:
+                template = old_states[0]["pcdmoe_expert_templates"][block_idx]
+                adapter.experts[expert_id].load_state_dict(template, strict=True)
             l2sp_anchor = {
                 name: parameter.detach().clone()
                 for name, parameter in new_parameters.items()
             }
+            activation_weight = 0.0
+            if bool(_cfg_value(settings, "ROBUST_RD", False)):
+                activation_weight = float(settings.ACTIVATION_WEIGHT)
+            novel_inputs = None
+            if activation_weight > 0:
+                triggered_classes = [
+                    cid for cid, values in decision.class_diagnostics.items()
+                    if values.get("median_best_z") is not None and values["median_best_z"] > decision.threshold
+                ]
+                novel_inputs = ref_x[torch.isin(ref_y, ref_y.new_tensor(triggered_classes))]
+                if not novel_inputs.numel():
+                    raise RuntimeError("Expansion must carry a non-empty novelty witness.")
+            birth_records = None
+            if bool(_cfg_value(settings, "BIRTH_ANCHORS", False)):
+                birth_records = [state["final_feature_anchors"] for state in old_states]
 
             # RD fitting and error calibration are an independent stage. The
             # current block input is fixed because all shallower blocks are
@@ -2909,6 +3638,7 @@ class Runner:
                 "ce_loss": [],
                 "l2sp_loss": [],
                 "feature_space_loss": [],
+                "historical_ce_loss": [],
                 "routing_preservation_loss": [],
                 "layer_feature_preservation_loss": [],
                 "classification_samples_per_epoch": [],
@@ -2931,7 +3661,7 @@ class Runner:
                 self.model.eval()
                 totals = {
                     "ce": 0.0, "l2sp": 0.0, "feature": 0.0,
-                    "routing": 0.0, "layer_feature": 0.0, "count": 0,
+                    "routing": 0.0, "layer_feature": 0.0, "historical_ce": 0.0, "count": 0,
                 }
                 observed_train_classes = set()
                 epoch_refreshes = 0
@@ -2950,8 +3680,9 @@ class Runner:
                     # same parameter version; an epoch-level cache is stale as
                     # soon as its first optimizer step changes the new expert.
                     self.model.eval()
+                    bank_options = {} if bilevel_context is None else {"bilevel_context": bilevel_context}
                     bank = self._build_incremental_bank(
-                        extract_loader, class_index, old_states, semantic_proto
+                        extract_loader, class_index, old_states, semantic_proto, **bank_options
                     )
                     bank["encoder_step"] = int(optimizer_update_step)
                     epoch_encoder_steps.append(int(optimizer_update_step))
@@ -2968,6 +3699,7 @@ class Runner:
                         adapter.experts[expert_id], l2sp_anchor
                     )
                     feature_loss = ce_loss.new_zeros(())
+                    historical_ce_loss = ce_loss.new_zeros(())
                     routing_loss = ce_loss.new_zeros(())
                     layer_feature_loss = ce_loss.new_zeros(())
                     if routing_preservation_weight > 0:
@@ -2981,7 +3713,7 @@ class Runner:
                             historical_anchor_sets["expert_mean"],
                             historical_anchor_sets["expert_var"],
                         )
-                    if feature_preservation_weight > 0:
+                    if feature_preservation_weight > 0 or historical_ce_weight > 0:
                         anchor_count = int(old_prefix_tokens.size(0))
                         selected_count = min(int(anchor_batch_size), anchor_count)
                         selected = torch.randperm(
@@ -2989,14 +3721,36 @@ class Runner:
                         )[:selected_count]
                         # Keep the same deterministic feature mode used by
                         # support-bank construction and query classification.
-                        feature_loss = self._final_feature_anchor_loss(
-                            old_prefix_tokens.index_select(0, selected),
-                            old_final_features.index_select(0, selected),
+                        if historical_ce_weight > 0:
+                            current = self.model_without_dp.extract_img_feature_from_reference_prefix(
+                                old_prefix_tokens.index_select(0,selected))
+                            feature_loss,historical_ce_loss = global_anchor_objective(
+                                current,old_final_features.index_select(0,selected),
+                                old_anchor_labels.index_select(0,selected),bank["global_full"],
+                                bank["global_ids"],bank.get("base_metric"),scale)
+                        else:
+                            feature_loss = self._final_feature_anchor_loss(
+                                old_prefix_tokens.index_select(0, selected),
+                                old_final_features.index_select(0, selected),
+                            )
+                    if birth_records is not None:
+                        layer_drift, route_drift = replay_birth_loss(
+                            self.model_without_dp.clip_model.visual, birth_records,
+                            block_order.index(block_idx), anchor_batch_size or 16, self.device,
                         )
+                        layer_feature_loss = layer_feature_loss + layer_drift
+                        routing_loss = routing_loss + route_drift
+                    activation_loss = ce_loss.new_zeros(())
+                    if novel_inputs is not None:
+                        route_logits, _ = adapter.routing_outputs(novel_inputs)
+                        activation_loss = new_expert_activation_loss(
+                            route_logits, expert_id, float(settings.ACTIVATION_TARGET_MASS))
                     total_loss = (
                         ce_loss
+                        + activation_weight * activation_loss
                         + l2sp_weight * l2sp_loss
                         + feature_preservation_weight * feature_loss
+                        + historical_ce_weight * historical_ce_loss
                         + routing_preservation_weight * routing_loss
                         + layer_feature_preservation_weight * layer_feature_loss
                     )
@@ -3011,9 +3765,11 @@ class Runner:
                     optimizer.step()
                     optimizer_update_step += 1
                     count = int(labels.numel())
+                    totals["activation"] = totals.get("activation", 0.0) + float(activation_loss.item()) * count
                     totals["ce"] += float(ce_loss.item()) * count
                     totals["l2sp"] += float(l2sp_loss.item()) * count
                     totals["feature"] += float(feature_loss.item()) * count
+                    totals["historical_ce"] += float(historical_ce_loss.item()) * count
                     totals["routing"] += float(routing_loss.item()) * count
                     totals["layer_feature"] += float(layer_feature_loss.item()) * count
                     totals["count"] += count
@@ -3027,12 +3783,15 @@ class Runner:
                 history["ce_loss"].append(totals["ce"] / denominator)
                 history["l2sp_loss"].append(totals["l2sp"] / denominator)
                 history["feature_space_loss"].append(totals["feature"] / denominator)
+                history["historical_ce_loss"].append(totals["historical_ce"] / denominator)
                 history["routing_preservation_loss"].append(totals["routing"] / denominator)
                 history["layer_feature_preservation_loss"].append(totals["layer_feature"] / denominator)
+                history.setdefault("activation_loss", []).append(totals["activation"] / denominator)
                 history["loss"].append(
-                    totals["ce"] / denominator
+                    totals["ce"] / denominator + activation_weight * totals["activation"] / denominator
                     + l2sp_weight * totals["l2sp"] / denominator
                     + feature_preservation_weight * totals["feature"] / denominator
+                    + historical_ce_weight * totals["historical_ce"] / denominator
                     + routing_preservation_weight * totals["routing"] / denominator
                     + layer_feature_preservation_weight * totals["layer_feature"] / denominator
                 )
@@ -3044,8 +3803,10 @@ class Runner:
                     f"ce={history['ce_loss'][-1]:.5f} "
                     f"l2sp={history['l2sp_loss'][-1]:.6f} "
                     f"feature={history['feature_space_loss'][-1]:.6f} "
+                    f"historical_ce={history['historical_ce_loss'][-1]:.6f} "
                     f"routing={history['routing_preservation_loss'][-1]:.6f} "
                     f"layer_feature={history['layer_feature_preservation_loss'][-1]:.6f} "
+                    f"activation={history['activation_loss'][-1]:.6f} "
                     f"prototype_refreshes={epoch_refreshes}"
                 )
 
@@ -3056,6 +3817,36 @@ class Runner:
             adapter.freeze_all()
             self._assert_moe_frozen(f"after sequential block {block_idx}")
             training[block_idx] = history
+            hard_admission = bool(_cfg_value(self._visual_moe_cfg(), "FEATURE_SPACE_HARD_ADMISSION", True))
+            if not all(torch.isfinite(param).all() for param in expert_parameters + router_parameters):
+                raise FloatingPointError(f"Block {block_idx} incremental parameters are non-finite.")
+            if hard_admission and bool(_cfg_value(self._pcdmoe(), "ROBUST_RD", False)):
+                admission = self._admit_incremental_expert(
+                    block_idx, adapter, old_states, entry_features=historical_entry_features,
+                )
+                history["admission"] = admission
+                decisions[-1]["admission"] = admission
+                if not admission["accepted"]:
+                    reused.append({
+                        "block_idx": block_idx,
+                        "mode": "reuse_after_rejected_expansion",
+                        "expert_count": int(adapter.num_experts),
+                    })
+                    processed_blocks.append(block_idx)
+                    continue
+            if not hard_admission:
+                print(f"=> [Expert-Active][B{block_idx}] expert={expert_id} frozen=True")
+                old_samples = historical_anchor_sets.get("route_samples")
+                if old_samples is not None:
+                    with torch.no_grad():
+                        new_mean = float(adapter.expert_responsibility(ref_x, expert_id).mean())
+                        old_mean = float(adapter.expert_responsibility(old_samples, expert_id).mean())
+                    history["new_expert_route_separation"] = {
+                        "new_mean": new_mean, "old_mean": old_mean, "difference": new_mean - old_mean,
+                        "support_count": int(ref_x.size(0)), "old_anchor_count": int(old_samples.size(0)),
+                    }
+                    print(f"=> [Route-Separation][S{task_id}][B{block_idx}] "
+                          f"{json.dumps(history['new_expert_route_separation'])}", flush=True)
             expanded.append({
                 "block_idx": block_idx,
                 "expert_id": int(expert_id),
@@ -3082,29 +3873,187 @@ class Runner:
 
     def _build_and_refine_task_state(self, current_class_name, extract_loader, class_index,
                                      old_states, semantic_proto=None, session_id=0):
-        """Build a novel visual prototype, then apply the single semantic-guided calibration."""
+        """Store each new visual center and the feature anchors needed to replay it."""
         state = self.model_without_dp.build_task_statistics(
             current_class_name, extract_loader, class_index,
         )
         if semantic_proto is not None:
             state["description_proto"] = F.normalize(torch.as_tensor(semantic_proto, device=self.device).float(), dim=-1)
-        semantic = state["description_proto"].to(self.device).float()
-        visual, calibration = self._semantic_guided_visual_prototype_calibration(
-            state["image_proto"].to(self.device), semantic, state["support_count"], old_states,
-        )
-        state["image_proto"] = visual.detach()
-        state["calibration_alpha"] = calibration["alpha"].detach().cpu()
-        state["semantic_confidence"] = calibration["semantic_confidence"].detach().cpu()
+        if self._uses_bilevel_calibration():
+            state["prototype_calibration"] = "bimc"
+        else:
+            self._apply_legacy_prototype_calibration(state, old_states, class_index, session_id)
         state["class_ids"] = torch.as_tensor(class_index, device=self.device, dtype=torch.long)
         state["class_index"] = state["class_ids"]
         state["encoder_version"] = 0
         state["creation_session"] = int(session_id)
         state["anchor_by_block"] = self._collect_class_anchors(extract_loader)
         state["reference_cls_by_block"] = self._collect_reference_cls_cache(extract_loader)
-        state["final_feature_anchors"] = self._collect_final_feature_anchors(
-            extract_loader, int(session_id)
-        )
+        state["final_feature_anchors"] = self._collect_final_feature_anchors(extract_loader, int(session_id))
         return state
+
+    def _apply_legacy_prototype_calibration(self, state, old_states, class_index, session_id):
+        semantic = state["description_proto"].to(self.device).float()
+        visual_cfg = self._visual_moe_cfg()
+        prior_weight = float(_cfg_value(visual_cfg, "NOVEL_DEPLOYMENT_PRIOR_WEIGHT", -1.0))
+        if prior_weight != -1.0 and not 0.0 <= prior_weight <= 1.0:
+            raise ValueError("NOVEL_DEPLOYMENT_PRIOR_WEIGHT must be -1 or in [0, 1].")
+        options = {} if prior_weight == -1.0 else {"deployment_prior_weight": prior_weight}
+        raw = state["image_proto"].to(self.device)
+        visual, calibration = self._semantic_guided_visual_prototype_calibration(
+            raw, semantic, state["support_count"], old_states, **options,
+        )
+        if options:
+            state["deployment_prior_weight"] = prior_weight
+        if old_states and not bool(_cfg_value(visual_cfg, "FEATURE_SPACE_HARD_ADMISSION", True)):
+            with torch.no_grad():
+                metric = old_states[0].get("base_metric")
+                raw_unit, fused_unit = (metric_unit(z, metric) for z in (raw, visual))
+                geometry = {
+                    "class_ids": [int(cid) for cid in class_index],
+                    "prior_weight": float(calibration["alpha"][0]),
+                    "raw_cosine": (raw_unit @ raw_unit.T).cpu().tolist(),
+                    "fused_cosine": (fused_unit @ fused_unit.T).cpu().tolist(),
+                }
+            print(f"=> [Prototype-Geometry][S{session_id}] {json.dumps(geometry)}", flush=True)
+        state["image_proto"] = visual.detach()
+        state["calibration_alpha"] = calibration["alpha"].detach().cpu()
+        state["semantic_confidence"] = calibration["semantic_confidence"].detach().cpu()
+
+    def _specialize_base_experts(self, state, train_loader, extract_loader, query_loader):
+        """Select a Base expert continuation using independent training-source Query."""
+        settings = self._pcdmoe()
+        epochs = int(_cfg_value(settings, "BASE_SPECIALIZATION_EPOCHS", 0))
+        if epochs == 0:
+            return None
+        from sklearn.cluster import KMeans
+        groups = int(self._visual_moe_cfg().NUM_BASE_EXPERTS)
+        semantics = F.normalize(state["description_proto"].detach().float(), dim=-1)
+        cluster_ids = KMeans(n_clusters=groups, n_init=10, random_state=int(self.cfg.SEED)).fit_predict(
+            semantics.cpu().numpy())
+        class_groups = torch.as_tensor(cluster_ids, device=self.device, dtype=torch.long)
+        adapters = list(self._moe_adapters())
+        if epochs < 0 or groups > semantics.size(0) or query_loader is None:
+            raise ValueError("Base specialization requires valid epochs, groups and independent Query.")
+        group_weight = float(settings.BASE_GROUP_ROUTING_WEIGHT)
+        lr = float(settings.BASE_SPECIALIZATION_LR)
+        if not math.isfinite(group_weight) or group_weight < 0 or not math.isfinite(lr) or lr <= 0:
+            raise ValueError("Invalid Base specialization learning rate or group-routing weight.")
+
+        amp = torch.device(self.device).type == "cuda" and self.cfg.TRAINER.BiMC.PREC == "amp"
+        @torch.no_grad()
+        def validation():
+            self.model.eval()
+            def features(loader, mirror):
+                rows, labels = [], []
+                for batch in loader:
+                    images, y = self.parse_batch(batch)
+                    with torch.autocast(device_type=torch.device(self.device).type, enabled=amp):
+                        original = self.model_without_dp.extract_img_feature(images)
+                        flipped = self.model_without_dp.extract_img_feature(images.flip(-1)) if mirror else None
+                    feature = F.normalize(original.float(), dim=-1)
+                    if flipped is not None:
+                        feature = F.normalize(feature + F.normalize(flipped.float(), dim=-1), dim=-1)
+                    rows.append(feature)
+                    labels.append(self._targets_to_columns(y, state))
+                return torch.cat(rows), torch.cat(labels)
+            train_features, train_labels = features(extract_loader, True)
+            query_features, query_labels = features(query_loader, False)
+            _, score = select_base_bank(train_features, train_labels, query_features, query_labels,
+                                        state["text_features"].float(), semantics)
+            return score
+
+        best_score = validation()
+        best = {block: copy.deepcopy(adapter.state_dict()) for block, adapter in adapters}
+        best_epoch = 0
+        trace = []
+        for _, adapter in adapters:
+            adapter.freeze_all()
+            adapter.experts.requires_grad_(True)
+            adapter.router.requires_grad_(True)
+        parameters = [p for _, adapter in adapters for p in adapter.parameters() if p.requires_grad]
+        optimizer = optim.AdamW(parameters, lr=lr, weight_decay=float(self.cfg.TRAINER.BiMC.OPTIM.WEIGHT_DECAY))
+        scaler = torch.cuda.amp.GradScaler(enabled=amp, init_scale=128.0)
+        for epoch in range(epochs):
+            self.model.train()
+            totals = {"ce": 0., "routing": 0., "count": 0}
+            for batch in train_loader:
+                images, labels = self.parse_batch(batch)
+                targets = self._targets_to_columns(labels, state)
+                optimizer.zero_grad(set_to_none=True)
+                with torch.autocast(device_type=torch.device(self.device).type, enabled=amp):
+                    logits, _, auxiliary = self.model_without_dp.forward_train(images, state)
+                    ce = F.cross_entropy(logits.float(), targets)
+                    routing = torch.stack([F.cross_entropy(aux["logits"].float(), class_groups[targets])
+                                           for aux in auxiliary]).mean()
+                    loss = ce + group_weight * routing
+                if not torch.isfinite(loss):
+                    raise FloatingPointError("Non-finite Base specialization objective.")
+                scaler.scale(loss).backward()
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(parameters, 1.0, error_if_nonfinite=not amp)
+                scaler.step(optimizer)
+                scaler.update()
+                totals["ce"] += float(ce.detach()) * len(labels)
+                totals["routing"] += float(routing.detach()) * len(labels)
+                totals["count"] += len(labels)
+            score = validation()
+            trace.append({"epoch": epoch + 1, "query_accuracy": score,
+                          "ce": totals["ce"] / totals["count"],
+                          "group_routing": totals["routing"] / totals["count"]})
+            if score > best_score + 1e-12:
+                best_score, best_epoch = score, epoch + 1
+                best = {block: copy.deepcopy(adapter.state_dict()) for block, adapter in adapters}
+            print(f"=> [Base-Specialization][{epoch+1}/{epochs}] Query={100*score:.2f}% "
+                  f"best={100*best_score:.2f}% best_epoch={best_epoch}", flush=True)
+        for block, adapter in adapters:
+            adapter.load_state_dict(best[block], strict=True)
+            adapter.freeze_all()
+        self._train_base_descriptors(train_loader, extract_loader)
+        return {"selected_epoch": best_epoch, "query_accuracy": best_score,
+                "class_ids": state["class_ids"].detach().cpu(),
+                "class_groups": class_groups.detach().cpu(), "history": trace}
+
+    def _report_performance_acceptance(self, session_id, accuracy):
+        settings = _cfg_value(self.cfg.TRAINER.BiMC, "PERFORMANCE_ACCEPTANCE", None)
+        if not bool(_cfg_value(settings, "ENABLE", False)):
+            return
+        thresholds = [float(v) for v in settings.SESSION_BASELINE]
+        value = float(accuracy["mean_acc"])
+        pd = float(accuracy["performance_drop"])
+        if (not 0 <= session_id < len(thresholds) or not all(math.isfinite(v) for v in thresholds)
+                or not math.isfinite(value) or not math.isfinite(pd)):
+            raise RuntimeError("Performance acceptance requires finite metrics and aligned Session baselines.")
+        final_session = session_id == len(thresholds) - 1
+        check_pd = final_session and bool(_cfg_value(settings, "CHECK_FINAL_PD", True))
+        max_pd = float(settings.MAX_FINAL_PD) if check_pd else None
+        aa = float(accuracy["average_accuracy"])
+        min_aa = float(_cfg_value(settings, "MIN_FINAL_AA", 0.0))
+        baseline = thresholds[session_id]
+        failed_targets = []
+        rules = [f"Current>{baseline:.3f}%"]
+        if value <= baseline:
+            failed_targets.append("Current")
+        if max_pd is not None:
+            rules.append(f"PD<{max_pd:.3f}")
+            if pd >= max_pd:
+                failed_targets.append("PD")
+        if final_session and min_aa > 0:
+            rules.append(f"AA>={min_aa:.3f}")
+            if aa < min_aa:
+                failed_targets.append("AA")
+
+        status = "MISS" if failed_targets else "PASS"
+        print(f"=> [Performance-{status}] Session={session_id} Current={value:.3f}% PD={pd:.3f} "
+              f"AA={aa:.3f} targets=({', '.join(rules)}) "
+              f"missed={','.join(failed_targets) or 'none'}", flush=True)
+        return {
+            "passed": not failed_targets,
+            "failed_targets": failed_targets,
+            "session_baseline": baseline,
+            "max_final_pd": max_pd,
+            "min_final_aa": min_aa if final_session and min_aa > 0 else None,
+        }
 
     def run(self):
         configured_end = int(_cfg_value(self.cfg.TRAINER.BiMC, "END_SESSION", -1))
@@ -3125,6 +4074,9 @@ class Runner:
             class_index = self.data_manager.class_index_in_task[task_id]
             class_names = np.array(self.data_manager.class_names)[class_index].tolist()
             semantic_support_loader = semantic_query_loader = None
+            base_specialization = None
+            base_adapter_initialization = None
+            rd_train_loader = None
             if task_id == 0 and use_moe:
                 split = self.base_semantic_validation_split
                 if not isinstance(split, dict):
@@ -3133,6 +4085,16 @@ class Runner:
                 extract_loader = self.data_manager.get_base_source_dataloader(split["base_train_source_ids"])
                 semantic_support_loader = self.data_manager.get_base_source_dataloader(split["support_source_ids"])
                 semantic_query_loader = self.data_manager.get_base_source_dataloader(split["query_source_ids"])
+                if bool(_cfg_value(self._pcdmoe(), "BASE_FINAL_REFIT_FULL_SUPPORT", False)):
+                    if self._class_heldout_recipe() is None or int(_cfg_value(
+                            self._pcdmoe(), "BASE_SPECIALIZATION_EPOCHS", 0)) != 0:
+                        raise ValueError("Full Base refit requires frozen class-heldout calibration and no Query-based specialization.")
+                    rd_train_loader = train_loader
+                    all_base_sources = (split["base_train_source_ids"] + split["support_source_ids"]
+                                        + split["query_source_ids"])
+                    train_loader = self.data_manager.get_base_training_dataloader(all_base_sources)
+                    print(f"=> [Base-Final-Refit] optimizer_sources={len(all_base_sources)} "
+                          f"rd_fit_pool={len(split['base_train_source_ids'])} calibration=frozen_class_heldout",flush=True)
             else:
                 extract_loader = self.data_manager.get_dataloader(
                     task_id, source="train", mode="test", accumulate_past=False)
@@ -3152,17 +4114,53 @@ class Runner:
                     state["class_ids"] = torch.as_tensor(class_index, device=self.device, dtype=torch.long)
                     state["class_index"] = state["class_ids"]
                     if use_moe:
-                        self.train_base_task(state, train_loader, extract_loader)
+                        base_init = _cfg_value(self._checkpoint_cfg(), "BASE_INIT", "")
+                        adapter_init = _cfg_value(self._checkpoint_cfg(), "BASE_ADAPTER_INIT", "")
+                        adapter_refit = bool(_cfg_value(self._checkpoint_cfg(), "BASE_ADAPTER_REFIT", False))
+                        if adapter_init and base_init:
+                            raise ValueError("Choose either a paired Base checkpoint or audited adapter initialization.")
+                        if adapter_refit and (not adapter_init or self._class_heldout_recipe() is None
+                                              or not bool(_cfg_value(self._pcdmoe(), "BASE_TRANSFER_ENABLE", False))):
+                            raise ValueError("Audited Base adapter refit requires a fixed calibration recipe and Base transfer training.")
+                        if adapter_init:
+                            base_adapter_initialization = self._initialize_base_adapters(adapter_init)
+                            if adapter_refit:
+                                if any(a.num_experts != a.base_expert_count for _,a in self._moe_adapters()):
+                                    raise ValueError("Base adapter refit cannot reopen incremental experts.")
+                                self.model_without_dp._apply_freeze_policy()
+                                self.train_base_task(state,train_loader,extract_loader,rd_train_loader)
+                                base_adapter_initialization["refit_epochs"] = int(self.cfg.TRAINER.BiMC.OPTIM.BASE_EPOCHS)
+                            else:
+                                self._train_base_descriptors(
+                                    rd_train_loader if rd_train_loader is not None else train_loader, extract_loader)
+                        elif base_init:
+                            base_adapter_initialization = self._reuse_matched_base(base_init)
+                        else:
+                            if rd_train_loader is None:
+                                self.train_base_task(state, train_loader, extract_loader)
+                            else:
+                                self.train_base_task(state, train_loader, extract_loader, rd_train_loader)
+                        base_specialization = self._specialize_base_experts(
+                            state, train_loader, extract_loader, semantic_query_loader)
                         self.model.eval()
                         state = self.model_without_dp.build_task_statistics(
                             class_names, extract_loader, class_index)
                         state["class_ids"] = torch.as_tensor(class_index, device=self.device, dtype=torch.long)
                         state["class_index"] = state["class_ids"]
-                        alpha, alpha_diagnostics = self._calibrate_semantic_alpha(
-                            state, semantic_support_loader, semantic_query_loader
-                        )
+                        self._refine_base_bank(state, extract_loader, semantic_support_loader, semantic_query_loader)
+                        state["base_specialization_validation"] = base_specialization
+                        state["base_adapter_initialization"] = base_adapter_initialization
+                        if self._uses_bilevel_calibration():
+                            alpha, alpha_diagnostics = 0.0, {"method": "bimc_fixed_weights"}
+                        else:
+                            alpha, alpha_diagnostics = self._calibrate_semantic_alpha(
+                                state, semantic_support_loader, semantic_query_loader
+                            )
                         state["semantic_calibration_alpha"] = float(alpha)
                         state["semantic_calibration_validation"] = self._cpu_copy(alpha_diagnostics)
+                        state["rd_threshold_validation"] = self._base_pcdmoe_thresholds(
+                            semantic_support_loader, semantic_query_loader, extract_loader)
+                        self._base_pcdmoe_templates(state, semantic_support_loader, semantic_query_loader)
                     state["encoder_version"] = 0
                     state["creation_session"] = 0
                     state["anchor_by_block"] = self._collect_class_anchors(extract_loader)
@@ -3188,7 +4186,8 @@ class Runner:
                 )
                 # Task offsets are deliberately absent from prediction. Keep a
                 # zero-valued compatibility field for old checkpoint readers.
-                merged = self.merge_dicts(state_dict_list)
+                merged = (self._bilevel_classifier(state_dict_list) if self._uses_bilevel_calibration()
+                          else self.merge_dicts(state_dict_list))
                 final_routing = {}
                 if use_moe:
                     final_routing = self._routing_diagnostics(
@@ -3200,20 +4199,18 @@ class Runner:
                     torch.cuda.synchronize()
                 elapsed = time.perf_counter() - start_time
                 print(f"+++++++++++ session {task_id}, time: {elapsed:.3f}s ++++++++++++++++")
-                task_history = self.task_acc_list + [acc["task_acc"]]
-                forgetting = []
-                for old_task in range(task_id + 1):
-                    best = max(float(task_history[session][old_task])
-                               for session in range(old_task, task_id + 1))
-                    current = float(task_history[task_id][old_task])
-                    forgetting.append(best - current)
-                acc["performance_drop"] = float(np.mean(forgetting)) if forgetting else 0.0
+                initial_accuracy = float(self.acc_list[0]) if self.acc_list else float(acc["mean_acc"])
+                acc["performance_drop"] = initial_accuracy - float(acc["mean_acc"])
                 self.acc_list.append(round(acc["mean_acc"], 3))
                 acc["average_accuracy"] = float(np.mean(self.acc_list))
+                acceptance = self._report_performance_acceptance(task_id, acc)
+                if acceptance is not None:
+                    acc["performance_acceptance"] = acceptance
                 print(f"=> Session [{task_id}], AA={acc['average_accuracy']:.3f}, "
                       f"Current={acc['mean_acc']:.3f}, Base={acc['base_avg_acc']:.2f}, "
                       f"Novel={acc['inc_avg_acc']:.2f}, H={acc['harmonic_acc']:.2f}, "
                       f"PD={acc['performance_drop']:.3f}")
+                print(f"=> [Task-wise][Session {task_id}] {acc['task_acc']}")
                 self.task_acc_list.append(acc["task_acc"])
                 self.session_diagnostics.append({
                     "session": int(task_id),
@@ -3240,13 +4237,19 @@ class Runner:
     @torch.no_grad()
     def inference_task_bilevel(self, task_id, state_dict):
         """One current encoder, one feature space, one global calibrated prototype bank."""
-        prototypes = F.normalize(state_dict["image_proto"].to(self.device).float(), dim=-1)
+        metric = state_dict.get("base_metric")
+        prototypes = metric_unit(state_dict["image_proto"].to(self.device), metric)
         class_ids = torch.as_tensor(state_dict["class_ids"], device=self.device, dtype=torch.long)
         test_loader = self.data_manager.get_dataloader(task_id, source="test", mode="test")
         all_logits, all_targets = [], []
+        amp = torch.device(self.device).type == "cuda" and self.cfg.TRAINER.BiMC.PREC == "amp"
         for batch in tqdm(test_loader, desc=f"Global Prototype Eval {task_id}"):
             images, labels = self.parse_batch(batch)
-            features = F.normalize(self.model_without_dp.extract_img_feature(images).float(), dim=-1)
+            # Run only visual encoding in mixed precision; normalize and
+            # score in float32 as before.
+            with torch.autocast(device_type=torch.device(self.device).type, enabled=amp):
+                visual = self.model_without_dp.extract_img_feature(images)
+            features = metric_unit(visual, metric)
             all_logits.append(100.0 * features @ prototypes.t())
             all_targets.append(labels)
         logits = torch.cat(all_logits, dim=0)
@@ -3254,6 +4257,29 @@ class Runner:
         result = self.evaluator.calc_accuracy(logits, targets, task_id, class_ids=class_ids)
         result["error_flow"] = self.evaluator.error_flow(
             logits, targets, task_id, class_ids=class_ids)
+        if task_id > 0:
+            novel_ids = torch.as_tensor(self.data_manager.class_index_in_task[task_id], device=self.device)
+            novel_columns = torch.isin(class_ids, novel_ids)
+            novel_rows = torch.isin(targets, novel_ids)
+            predictions = class_ids[logits.argmax(dim=1)]
+            novel_predictions = class_ids[novel_columns][logits[:, novel_columns].argmax(dim=1)]
+            old_predictions = class_ids[~novel_columns][logits[:, ~novel_columns].argmax(dim=1)]
+            old_right = old_predictions.eq(targets)
+            predicted_novel = torch.isin(predictions, novel_ids)
+            competition = {
+                "novel_count": int(novel_rows.sum()),
+                "novel_correct": int((novel_rows & predictions.eq(targets)).sum()),
+                "novel_internal_correct": int((novel_rows & novel_predictions.eq(targets)).sum()),
+                "new_to_old": int((novel_rows & ~predicted_novel).sum()),
+                "old_count": int((~novel_rows).sum()),
+                "old_to_new": int((~novel_rows & predicted_novel).sum()),
+                "old_correct_lost_to_new": int((~novel_rows & old_right & predicted_novel).sum()),
+                "old_only_task_acc": self.evaluator.calc_accuracy(
+                    logits[~novel_rows][:, ~novel_columns], targets[~novel_rows],
+                    task_id - 1, class_ids=class_ids[~novel_columns])["task_acc"],
+            }
+            result["prototype_competition"] = competition
+            print(f"=> [Prototype-Competition][S{task_id}] {json.dumps(competition)}", flush=True)
         result["prototype_classifier"] = {
             "num_classes": int(class_ids.numel()),
             "feature_space_versions": 1,

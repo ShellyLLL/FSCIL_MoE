@@ -550,7 +550,7 @@ class VisualMoEAdapter(nn.Module):
         self, route_anchor_mean, route_anchor_var,
         expert_anchor_mean, expert_anchor_var,
     ):
-        """Penalize the newest expert's gated residual energy on historical layer anchors."""
+        """Preserve the full Softmax mixture's pre-expansion residual on old inputs."""
         fields = (route_anchor_mean, route_anchor_var, expert_anchor_mean, expert_anchor_var)
         if any(value is None for value in fields):
             raise ValueError("Feature-space preservation requires route and expert-input historical anchors.")
@@ -558,16 +558,26 @@ class VisualMoEAdapter(nn.Module):
         expert_anchors = self._anchor_points(expert_anchor_mean, expert_anchor_var).to(device=self.residual_scale.device)
         if route_anchors.shape != expert_anchors.shape:
             raise ValueError("Historical route and expert-input anchors must have aligned class rows and dimensions.")
-        _, weights = self.routing_outputs(route_anchors)
-        newest_mass = weights[:, -1]
-        expert_output = self.experts[-1](expert_anchors.unsqueeze(0)).squeeze(0)
-        gated_residual = self.residual_scale.to(expert_output.dtype) * newest_mass.unsqueeze(-1) * expert_output
+        gated_residual = self._historical_mixture_delta(route_anchors,expert_anchors)
         anchor_energy = expert_anchors.float().square().sum(dim=-1).clamp_min(1e-6)
         relative_residual_energy = gated_residual.float().square().sum(dim=-1) / anchor_energy
         loss = relative_residual_energy.mean()
         if not torch.isfinite(loss):
             raise FloatingPointError("Historical feature-space preservation loss is non-finite.")
         return loss
+
+    def _historical_mixture_delta(self, route_anchors, expert_anchors):
+        """R_after - R_before = p_new * (E_new - conditional historical mixture)."""
+        if self.num_experts <= self.base_expert_count:
+            raise RuntimeError("Historical mixture preservation requires a proposed incremental expert.")
+        _,weights=self.routing_outputs(route_anchors)
+        new_output=self.experts[-1](expert_anchors.unsqueeze(0)).squeeze(0)
+        with torch.no_grad():
+            _,old_weights=self.router(route_anchors,num_columns=self.num_experts-1)
+            historical=torch.zeros_like(new_output)
+            for k,expert in enumerate(self.experts[:-1]):
+                historical.add_(expert(expert_anchors.unsqueeze(0)).squeeze(0)*old_weights[:,k,None])
+        return self.residual_scale.to(new_output.dtype)*weights[:,-1,None]*(new_output-historical)
 
     @torch.no_grad()
     def snapshot_route_anchor_targets(self, route_anchor_mean, route_anchor_var):
@@ -617,10 +627,9 @@ class VisualMoEAdapter(nn.Module):
     ):
         route_anchors = self._anchor_points(route_anchor_mean, route_anchor_var).to(device=self.residual_scale.device)
         expert_anchors = self._anchor_points(expert_anchor_mean, expert_anchor_var).to(device=self.residual_scale.device)
-        _, weights = self.routing_outputs(route_anchors)
-        newest_mass = weights[:, -1]
-        expert_output = self.experts[-1](expert_anchors.unsqueeze(0)).squeeze(0)
-        residual = self.residual_scale.to(expert_output.dtype) * newest_mass.unsqueeze(-1) * expert_output
+        if self.num_experts <= self.base_expert_count:
+            return 0.0
+        residual = self._historical_mixture_delta(route_anchors,expert_anchors)
         return float(residual.float().norm(dim=-1).mean().item())
 
     def set_inference_expert_mask(self, disabled_expert_ids):
@@ -1072,6 +1081,7 @@ class VisionTransformer(nn.Module):
         for block in self.transformer.resblocks[start:]:
             adapted, aux = block(adapted, return_moe_aux=return_moe_aux)
             if aux is not None:
+                aux["block_cls_out"] = adapted[0]
                 aux_list.append(aux)
         tokens = adapted.permute(1, 0, 2)
         features = self.ln_post(tokens[:, 0, :])
