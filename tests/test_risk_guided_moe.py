@@ -556,7 +556,7 @@ class UnifiedDynamicMoETests(unittest.TestCase):
             runner.task_acc_list=[[80.0]]
             runner.session_diagnostics=[]
             target=runner.save_checkpoint(1,[])
-            payload=torch.load(target,map_location="cpu")
+            payload=torch.load(target,map_location="cpu",weights_only=False)
             self.assertEqual(payload["schema_version"],44)
             self.assertEqual(payload["expansion_policy"]["version"],29)
             self.assertEqual(payload["base_semantic_validation_split"],runner.base_semantic_validation_split)
@@ -583,6 +583,11 @@ class UnifiedDynamicMoETests(unittest.TestCase):
             runner._expansion_policy()
 
     def test_runner_loads_checkpoint_and_runs_only_the_next_session(self):
+        for use_relation in (False, True):
+            with self.subTest(semantic_relation_transfer=use_relation):
+                self._check_resume_next_session(use_relation)
+
+    def _check_resume_next_session(self, use_relation):
         with tempfile.TemporaryDirectory() as directory:
             cfg=setup_cfg("./configs/datasets/cub200.yaml","./configs/trainers/bimc.yaml")
             cfg.defrost()
@@ -595,6 +600,9 @@ class UnifiedDynamicMoETests(unittest.TestCase):
             cfg.TRAINER.BiMC.VISUAL_MOE.BILEVEL_CALIBRATION=False
             cfg.TRAINER.BiMC.VISUAL_MOE.SEMANTIC_CALIBRATION_SUPPORT_SHOT=1
             cfg.TRAINER.BiMC.VISUAL_MOE.SEMANTIC_CALIBRATION_QUERY_SHOT=1
+            if use_relation:
+                cfg.TRAINER.BiMC.PCDMOE.SEMANTIC_RELATION_TRANSFER=True
+                cfg.TRAINER.BiMC.PCDMOE.BASE_VISUAL_GEOMETRY_WEIGHT=1.0
             cfg.freeze()
 
             manifest=make_checkpoint_manifest()
@@ -604,6 +612,10 @@ class UnifiedDynamicMoETests(unittest.TestCase):
             adapter.freeze_all()
             model=make_bimc(adapter)
             base_state=make_checkpoint_task_state(0,[10,11],0)
+            if use_relation:
+                base_state["prototype_calibration"]="semantic_relation_transfer"
+                base_state["visual_relation_weight"]=torch.eye(8)
+                base_state["semantic_calibration_alpha"]=0.0
             model.base_enhanced_visual_prototype=base_state["image_proto"].clone()
 
             saver=Runner.__new__(Runner)
@@ -691,6 +703,8 @@ class UnifiedDynamicMoETests(unittest.TestCase):
             torch.testing.assert_close(torch.rand(4),expected_torch_draw,rtol=0,atol=0)
             self.assertEqual(runner._resume_completed_session,0)
             self.assertEqual(len(runner._resume_state_dict_list),1)
+            if use_relation:
+                torch.testing.assert_close(runner._resume_state_dict_list[0]["visual_relation_weight"], torch.eye(8))
             self.assertEqual(runner.acc_list,[80.0])
             self.assertEqual(runner.task_acc_list,[[80.0]])
             self.assertEqual(runner.base_reference_source_ids,[10,11])
@@ -705,6 +719,8 @@ class UnifiedDynamicMoETests(unittest.TestCase):
 
             calls=[]
             next_state=make_checkpoint_task_state(1,[20,21],1)
+            if use_relation:
+                next_state["prototype_calibration"]="semantic_relation_transfer"
             def train_next(task_id, train_loader, extract_loader, class_index, class_names, old_states):
                 calls.append(int(task_id))
                 self.assertEqual(len(old_states),1)
@@ -715,10 +731,14 @@ class UnifiedDynamicMoETests(unittest.TestCase):
             runner.train_incremental_task=train_next
             runner._base_reference_feature_diagnostics=lambda state:{}
             runner._historical_feature_anchor_diagnostics=lambda states:{}
-            runner.inference_task_bilevel=lambda task_id,merged:{
-                "mean_acc":75.0,"base_avg_acc":80.0,"inc_avg_acc":70.0,
-                "harmonic_acc":74.6667,"task_acc":[80.0,70.0],
-            }
+            def evaluate(task_id, merged):
+                if use_relation:
+                    self.assertEqual(merged["prototype_calibration"], "semantic_relation_transfer")
+                    self.assertEqual(merged["class_ids"].tolist(), [0, 1])
+                    self.assertNotIn("text_features", merged)
+                return {"mean_acc":75.0,"base_avg_acc":80.0,"inc_avg_acc":70.0,
+                        "harmonic_acc":74.6667,"task_acc":[80.0,70.0]}
+            runner.inference_task_bilevel=evaluate
             runner.run()
             self.assertEqual(calls,[1])
             self.assertEqual(runner.acc_list,[80.0,75.0])
@@ -770,20 +790,25 @@ class UnifiedDynamicMoETests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"semantic-validation split does not match"):
                 invalid_split_runner._load_resume_checkpoint_if_requested()
 
-            invalid_alpha_payload=copy.deepcopy(resumed_payload)
-            invalid_alpha_payload["task_states"][1]["calibration_alpha"]=torch.tensor([0.35])
-            invalid_alpha_path=directory+"/invalid_calibration_alpha.pth"
-            torch.save(invalid_alpha_payload,invalid_alpha_path)
+            invalid_calibration=copy.deepcopy(resumed_payload)
+            if use_relation:
+                invalid_calibration["task_states"][0]["visual_relation_weight"]=torch.eye(7)
+                message="Base visual relation transform is invalid"
+            else:
+                invalid_calibration["task_states"][1]["calibration_alpha"]=torch.tensor([0.35])
+                message="calibration alpha does not match the Base"
+            invalid_calibration_path=directory+"/invalid_calibration.pth"
+            torch.save(invalid_calibration,invalid_calibration_path)
             cfg.defrost()
-            cfg.TRAINER.BiMC.CHECKPOINT.RESUME=invalid_alpha_path
+            cfg.TRAINER.BiMC.CHECKPOINT.RESUME=invalid_calibration_path
             cfg.freeze()
-            invalid_alpha_runner=Runner.__new__(Runner)
-            invalid_alpha_runner.cfg=cfg
-            invalid_alpha_runner.model=invalid_alpha_runner.model_without_dp=make_bimc(ready_adapter())
-            invalid_alpha_runner.data_manager=FakeCheckpointDataManager()
-            invalid_alpha_runner.device=torch.device("cpu")
-            with self.assertRaisesRegex(ValueError,"calibration alpha does not match the Base"):
-                invalid_alpha_runner._load_resume_checkpoint_if_requested()
+            invalid_calibration_runner=Runner.__new__(Runner)
+            invalid_calibration_runner.cfg=cfg
+            invalid_calibration_runner.model=invalid_calibration_runner.model_without_dp=make_bimc(ready_adapter())
+            invalid_calibration_runner.data_manager=FakeCheckpointDataManager()
+            invalid_calibration_runner.device=torch.device("cpu")
+            with self.assertRaisesRegex(ValueError,message):
+                invalid_calibration_runner._load_resume_checkpoint_if_requested()
 
     def test_incremental_wrapper_rollback_restores_parameter_trainability(self):
         adapter=ready_adapter()

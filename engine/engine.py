@@ -21,7 +21,8 @@ from models.bimc import BiMC, align_visual_centers, bilevel_prototypes, recover_
 from models.pcdmoe import (build_base_bank, capture_birth_targets, class_medians, fit_expert_template,
                           metric_unit, new_expert_activation_loss, rd_responsibilities, replay_birth_loss, select_base_bank, select_shared_visual_metric, shared_visual_metric, session_scores, session_threshold,
                           validate_birth_targets, load_class_heldout_recipe, base_transfer_objective,
-                          reset_validation_descriptors, global_anchor_objective, base_visual_geometry_loss)
+                          reset_validation_descriptors, global_anchor_objective, base_visual_geometry_loss,
+                          fit_visual_relation_weight, semantic_relation_graph, transfer_visual_prototypes)
 from utils.evaluator import AccuracyEvaluator
 
 
@@ -46,6 +47,8 @@ class Runner:
 
     def __init__(self, cfg):
         self.cfg = cfg
+        if self._uses_semantic_relation_transfer():
+            self._validate_semantic_relation_config()
         self.data_manager = DatasetManager(cfg)
         self.device = cfg.DEVICE.DEVICE_NAME
         self.model = BiMC(cfg, self.data_manager.template, self.device)
@@ -271,6 +274,25 @@ class Runner:
         trainer = getattr(getattr(getattr(self, "cfg", None), "TRAINER", None), "BiMC", None)
         return bool(_cfg_value(getattr(trainer, "VISUAL_MOE", None), "BILEVEL_CALIBRATION", False))
 
+    def _uses_semantic_relation_transfer(self):
+        return bool(_cfg_value(self._pcdmoe(), "SEMANTIC_RELATION_TRANSFER", False))
+
+    def _validate_semantic_relation_config(self):
+        trainer = self.cfg.TRAINER.BiMC
+        settings = self._pcdmoe()
+        if (not trainer.VISUAL_MOE.ENABLE or not trainer.FREEZE_VISUAL_BACKBONE
+                or not trainer.FREEZE_TEXT_ENCODER):
+            raise ValueError("PC-MoE relation transfer requires frozen CLIP and enabled visual MoE.")
+        if (self._uses_bilevel_calibration() or settings.SEMANTIC_EPISODES
+                or settings.CLASS_HELDOUT_RECIPE or settings.BASE_FINAL_REFIT_FULL_SUPPORT
+                or settings.BASE_SPECIALIZATION_EPOCHS or settings.PURE_VISUAL_BANK):
+            raise ValueError("PC-MoE relation transfer requires the Base mean bank and excludes legacy prototype calibration.")
+        if (settings.RELATION_EPOCHS < 1 or any(not math.isfinite(value) or value <= 0 for value in (
+                settings.RELATION_LR, trainer.INCREMENTAL.LOGIT_SCALE))):
+            raise ValueError("PC-MoE relation fitting requires positive epochs, learning rate and logit scale.")
+        if not math.isfinite(settings.BASE_SEMANTIC_CE_WEIGHT) or settings.BASE_SEMANTIC_CE_WEIGHT < 0:
+            raise ValueError("Base semantic cross-entropy requires a finite non-negative weight.")
+
     def _checkpoint_cfg(self):
         return getattr(self.cfg.TRAINER.BiMC, "CHECKPOINT", None)
 
@@ -379,6 +401,8 @@ class Runner:
                 raise ValueError("Invalid PC-DMoE training or calibration settings.")
             policy["version"] = 29
             policy["pcdmoe"] = dict(option)
+            for key in ("SEMANTIC_RELATION_TRANSFER", "BASE_SEMANTIC_CE_WEIGHT", "RELATION_EPOCHS", "RELATION_LR"):
+                policy["pcdmoe"].pop(key, None)
             if not float(_cfg_value(option, "BASE_VISUAL_GEOMETRY_WEIGHT", 0.0)):
                 policy["pcdmoe"].pop("BASE_VISUAL_GEOMETRY_WEIGHT", None)
             if not bool(_cfg_value(option, "BASE_BANK_REFINEMENT", False)):
@@ -398,6 +422,21 @@ class Runner:
         recipe = self._class_heldout_recipe()
         if recipe is not None:
             policy["class_heldout_recipe"] = recipe
+        if self._uses_semantic_relation_transfer():
+            self._validate_semantic_relation_config()
+            policy["base_prototype"] = "base_training_visual_mean"
+            policy["base_lifecycle"] = "visual_mean_then_relation_fit_then_rd_then_meta"
+            policy["prototype_calibration"] = "semantic_graph_over_seen_visual_centers"
+            policy["semantic_alpha_selection"] = "none"
+            policy["semantic_relation_transfer"] = {
+                "version": 1,
+                "base_semantic_ce_weight": option.BASE_SEMANTIC_CE_WEIGHT,
+                "base_visual_geometry_weight": option.BASE_VISUAL_GEOMETRY_WEIGHT,
+                "epochs": option.RELATION_EPOCHS,
+                "lr": option.RELATION_LR,
+                "batch_size": self.cfg.DATALOADER.TRAIN.BATCH_SIZE_BASE,
+                "prototype_views": option.PROTOTYPE_VIEWS,
+            }
         return policy
 
     def _class_heldout_recipe(self):
@@ -996,7 +1035,18 @@ class Runner:
                 raise ValueError(
                     f"Checkpoint session {session_index} class ids do not match the configured FSCIL split."
                 )
-            if session_index == 0 and state.get("prototype_calibration") == "bimc":
+            relation_state = state.get("prototype_calibration") == "semantic_relation_transfer"
+            if relation_state != self._uses_semantic_relation_transfer():
+                raise ValueError("Checkpoint prototype calibration does not match semantic relation transfer settings.")
+            if relation_state:
+                if session_index == 0:
+                    weight = state.get("visual_relation_weight")
+                    dim = torch.as_tensor(state["image_proto"]).size(-1)
+                    if (not torch.is_tensor(weight) or weight.shape != (dim, dim)
+                            or not weight.is_floating_point() or not torch.isfinite(weight).all()
+                            or calibrated_alpha != 0.0):
+                        raise ValueError("Checkpoint Base visual relation transform is invalid.")
+            elif session_index == 0 and state.get("prototype_calibration") == "bimc":
                 if not self._uses_bilevel_calibration():
                     raise ValueError("A BiMC Base checkpoint requires BILEVEL_CALIBRATION.")
             elif session_index == 0:
@@ -2669,6 +2719,19 @@ class Runner:
               f"text_weight={self.cfg.DATASET.BETA} metric=cosine", flush=True)
         return {"class_ids": ids, "image_proto": bank, "prototype_calibration": "bimc"}
 
+    @torch.no_grad()
+    def _semantic_relation_classifier(self, states):
+        # Rebuild the graph over raw birth centers so earlier graph outputs
+        # are never fed back into the next Session's nodes.
+        merged = self.merge_dicts(states)
+        ids = merged["class_ids"]
+        visual = merged["image_proto"]
+        graph = semantic_relation_graph(merged["text_features"])
+        weight = states[0]["visual_relation_weight"].to(device=visual.device, dtype=torch.float32)
+        bank = transfer_visual_prototypes(visual, graph, weight)
+        print(f"=> [Semantic-Relation] classes={ids.numel()} metric=cosine", flush=True)
+        return {"class_ids": ids, "image_proto": bank, "prototype_calibration": "semantic_relation_transfer"}
+
     def _build_incremental_bank(self, loader, class_index, old_states, semantic_proto=None, *,
                                 bilevel_context=None):
         """Build one calibrated prototype per class using its complete Support."""
@@ -2883,6 +2946,8 @@ class Runner:
         bank = F.normalize(state["image_proto"].detach().float(), dim=-1)
         visual = self.model_without_dp.clip_model.visual
         templates = {}
+        use_semantic_prior = (not self._uses_semantic_relation_transfer()
+                              and state.get("prototype_calibration") != "bimc")
         devices = [bank.device.index or 0] if bank.is_cuda else []
         with torch.random.fork_rng(devices=devices):
             for block, adapter in self._moe_adapters():
@@ -2894,8 +2959,8 @@ class Runner:
                     metric=state.get("base_metric"),
                     inner_steps=int(settings.META_INNER_STEPS),
                     old_query_weight=float(settings.META_OLD_QUERY_WEIGHT),
-                    semantic=(None if state.get("prototype_calibration") == "bimc" else
-                              F.normalize(state["description_proto"].to(self.device).float(), dim=-1)),
+                    semantic=(F.normalize(state["description_proto"].to(self.device).float(), dim=-1)
+                              if use_semantic_prior else None),
                     visual_prior=F.normalize(state.get("base_visual_prior", state["image_proto"]).to(self.device).float(), dim=-1),
                     alpha=float(state["semantic_calibration_alpha"]),
                     temperature=float(self._visual_moe_cfg().SEMANTIC_TEMPERATURE),
@@ -2906,12 +2971,15 @@ class Runner:
     @torch.no_grad()
     def _refine_base_bank(self, state, extract_loader, support_loader, query_loader):
         use_bilevel = self._uses_bilevel_calibration()
-        if not use_bilevel and not bool(_cfg_value(self._pcdmoe(), "BASE_BANK_REFINEMENT", False)):
+        use_relation = self._uses_semantic_relation_transfer()
+        if not (use_bilevel or use_relation or _cfg_value(self._pcdmoe(), "BASE_BANK_REFINEMENT", False)):
             return
+        if use_relation:
+            self._assert_moe_frozen("Base visual relation fitting")
         class_ids = state["class_ids"]
         amp = torch.device(self.device).type == "cuda" and self.cfg.TRAINER.BiMC.PREC == "amp"
 
-        def collect(loader, mirror):
+        def collect(loader, mirror, canonical=None):
             all_features, columns = [], []
             for batch in loader:
                 images, labels = self.parse_batch(batch)
@@ -2919,6 +2987,8 @@ class Runner:
                     original = self.model_without_dp.extract_img_feature(images)
                     mirrored = self.model_without_dp.extract_img_feature(images.flip(-1)) if mirror else None
                 features = F.normalize(original.float(), dim=-1)
+                if canonical is not None:
+                    canonical.append(features)
                 if mirrored is not None:
                     features = F.normalize(features + F.normalize(mirrored.float(), dim=-1), dim=-1)
                 all_features.append(features)
@@ -2927,9 +2997,10 @@ class Runner:
 
         if not class_ids.numel():
             raise ValueError("Base refinement requires a non-empty Base class bank.")
-        if use_bilevel:
+        if use_bilevel or use_relation:
             mirror = self.model_without_dp._prototype_view_count() == 2
-            features, labels = collect(extract_loader, mirror=mirror)
+            canonical = [] if use_relation and mirror else None
+            features, labels = collect(extract_loader, mirror=mirror, canonical=canonical)
             if bool(_cfg_value(self._pcdmoe(), "BASE_FINAL_REFIT_FULL_SUPPORT", False)):
                 support, support_labels = collect(support_loader, mirror=mirror)
                 query, query_labels = collect(query_loader, mirror=mirror)
@@ -2940,7 +3011,19 @@ class Runner:
             state["image_proto"] = centers
             state["base_visual_prior"] = centers
             state["base_bank_refinement"] = {"family": "mean", "metric": "cosine"}
-            state["prototype_calibration"] = "bimc"
+            if use_relation:
+                settings = self._pcdmoe()
+                query_features = torch.cat(canonical) if canonical is not None else features
+                with torch.enable_grad():
+                    state["visual_relation_weight"] = fit_visual_relation_weight(
+                        query_features, labels, centers, state["text_features"],
+                        epochs=int(settings.RELATION_EPOCHS), lr=float(settings.RELATION_LR),
+                        batch_size=int(self.cfg.DATALOADER.TRAIN.BATCH_SIZE_BASE),
+                        scale=float(self.cfg.TRAINER.BiMC.INCREMENTAL.LOGIT_SCALE),
+                    )
+                state["prototype_calibration"] = "semantic_relation_transfer"
+            else:
+                state["prototype_calibration"] = "bimc"
             state["support_count"] = torch.bincount(labels, minlength=class_ids.numel())
             state["sample_cnt"] = len(labels)
             self.model_without_dp.base_enhanced_visual_prototype = centers.detach().clone()
@@ -3088,9 +3171,11 @@ class Runner:
         lb_weight = float(_cfg_value(loss_cfg, "LB_WEIGHT", 0.01))
         num_experts = int(_cfg_value(self._visual_moe_cfg(), "NUM_BASE_EXPERTS", 4))
         transfer = bool(_cfg_value(self._pcdmoe(), "BASE_TRANSFER_ENABLE", False))
+        use_relation = self._uses_semantic_relation_transfer()
         geometry_weight = float(_cfg_value(self._pcdmoe(), "BASE_VISUAL_GEOMETRY_WEIGHT", 0.0))
-        if not math.isfinite(geometry_weight) or geometry_weight < 0 or (geometry_weight and not transfer):
-            raise ValueError("Base visual geometry requires Base transfer and a finite non-negative weight.")
+        if (not math.isfinite(geometry_weight) or geometry_weight < 0
+                or (geometry_weight and not (transfer or use_relation))):
+            raise ValueError("Base visual geometry requires reference features and a finite non-negative weight.")
         groups = semantics = None
         if transfer:
             from sklearn.cluster import KMeans
@@ -3099,7 +3184,12 @@ class Runner:
             assignments = KMeans(n_clusters=num_experts, n_init=10, random_state=int(self.cfg.SEED)
                                  ).fit_predict(task_stat["description_proto"].float().cpu().numpy())
             groups = torch.as_tensor(assignments,device=self.device,dtype=torch.long)
-        amp = transfer and torch.device(self.device).type == "cuda" and self.cfg.TRAINER.BiMC.PREC == "amp"
+        if use_relation:
+            text_prototypes = F.normalize(task_stat["text_features"].detach().float(), dim=-1)
+            visual_prototypes = F.normalize(task_stat["reference_image_proto"].detach().float(), dim=-1)
+            logit_scale = self.model_without_dp.clip_model.logit_scale.detach().float().exp()
+            semantic_ce_weight = float(self._pcdmoe().BASE_SEMANTIC_CE_WEIGHT)
+        amp = (transfer or use_relation) and torch.device(self.device).type == "cuda" and self.cfg.TRAINER.BiMC.PREC == "amp"
         scaler = torch.amp.GradScaler("cuda", enabled=amp, init_scale=128.)
         optimizer = self.build_base_optimizer()
         horizon = int(_cfg_value(self._pcdmoe(), "BASE_TRANSFER_SCHEDULE_EPOCHS", epochs)) if transfer else epochs
@@ -3109,29 +3199,39 @@ class Runner:
         print(f"\n========== Start Unified Base MoE Training ({epochs} epochs) ==========")
         for epoch in range(epochs):
             self.model.train()
-            totals = {"loss": 0.0, "ce": 0.0, "lb": 0.0, "kd": 0.0, "routing": 0.0, "geometry": 0.0, "n": 0}
+            totals = {"loss": 0.0, "ce": 0.0, "semantic_ce": 0.0, "lb": 0.0,
+                      "kd": 0.0, "routing": 0.0, "geometry": 0.0, "n": 0}
             for batch in tqdm(train_loader, desc=f"Base Epoch {epoch + 1}/{epochs}"):
                 images, labels = self.parse_batch(batch)
                 targets = self._targets_to_columns(labels, task_stat)
                 optimizer.zero_grad(set_to_none=True)
                 with torch.autocast(device_type=torch.device(self.device).type, enabled=amp):
-                    if transfer:
+                    if transfer or use_relation:
                         features, moe_aux, reference = self.model_without_dp.extract_img_feature_train(
                             images, return_reference=True)
+                    if transfer:
                         objective, parts = base_transfer_objective(
                             features, reference, task_stat["reference_image_proto"], semantics,
                             targets, moe_aux, groups,
-                            text_weight=float(self._pcdmoe().BASE_TRANSFER_TEXT_WEIGHT),
+                            text_weight=0.0 if use_relation else float(self._pcdmoe().BASE_TRANSFER_TEXT_WEIGHT),
                             kd_weight=float(self._pcdmoe().BASE_TRANSFER_KD_WEIGHT),
                             routing_weight=float(self._pcdmoe().BASE_TRANSFER_ROUTING_WEIGHT))
                         loss_ce = parts["ce"]
                         totals["kd"] += float(parts["kd"].detach())
                         totals["routing"] += float(parts["routing"].detach())
+                    elif use_relation:
+                        logits = logit_scale * (F.normalize(features.float(), dim=-1) @ visual_prototypes.T)
+                        loss_ce = objective = F.cross_entropy(logits, targets)
                     else:
-                        logits, img_feat, moe_aux = self.model_without_dp.forward_train(images, task_stat)
+                        logits, _, moe_aux = self.model_without_dp.forward_train(images, task_stat)
                         loss_ce = objective = F.cross_entropy(logits, targets)
                     loss_lb = compute_load_balance_loss(moe_aux, num_experts).to(images.device)
                     loss = ce_weight * objective + lb_weight * loss_lb
+                    if use_relation:
+                        semantic_logits = logit_scale * (F.normalize(features.float(), dim=-1) @ text_prototypes.T)
+                        semantic_ce = F.cross_entropy(semantic_logits, targets)
+                        loss = loss + semantic_ce_weight * semantic_ce
+                        totals["semantic_ce"] += float(semantic_ce.detach())
                 if geometry_weight:
                     geometry = base_visual_geometry_loss(features, reference)
                     loss = loss + geometry_weight * geometry
@@ -3153,6 +3253,7 @@ class Runner:
             n = max(1, totals["n"])
             print(f"=> [Base][{epoch+1}/{epochs}] loss={totals['loss']/n:.4f} "
                   f"ce={totals['ce']/n:.4f} lb={totals['lb']/n:.4f} "
+                  f"semantic_ce={totals['semantic_ce']/n:.4f} "
                   f"kd={totals['kd']/n:.4f} routing={totals['routing']/n:.4f} "
                   f"visual_geometry={totals['geometry']/n:.4f}")
         for _, adapter in self._moe_adapters():
@@ -3176,7 +3277,8 @@ class Runner:
                 {name: bool(parameter.requires_grad) for name, parameter in adapter.named_parameters()},
             ))
         try:
-            semantic_proto = self._build_session_semantic_prototype(current_class_name, class_index)
+            semantic_proto = (None if self._uses_semantic_relation_transfer() else
+                              self._build_session_semantic_prototype(current_class_name, class_index))
             use_admission = bool(_cfg_value(self._pcdmoe(), "ROBUST_RD", False))
             use_bilevel = self._uses_bilevel_calibration()
             entry_features = self._historical_entry_features(old_states) if use_admission or use_bilevel else None
@@ -3228,6 +3330,8 @@ class Runner:
                 )
             # Keep historical birth centers immutable. Capture the new centers
             # and their feature anchors before building the global classifier.
+            self._assert_moe_frozen("incremental Support prototype construction")
+            self.model.eval()
             result["task_state"] = self._build_and_refine_task_state(
                 current_class_name, extract_loader, class_index, old_states,
                 semantic_proto=semantic_proto, session_id=int(task_id),
@@ -3879,7 +3983,9 @@ class Runner:
         )
         if semantic_proto is not None:
             state["description_proto"] = F.normalize(torch.as_tensor(semantic_proto, device=self.device).float(), dim=-1)
-        if self._uses_bilevel_calibration():
+        if self._uses_semantic_relation_transfer():
+            state["prototype_calibration"] = "semantic_relation_transfer"
+        elif self._uses_bilevel_calibration():
             state["prototype_calibration"] = "bimc"
         else:
             self._apply_legacy_prototype_calibration(state, old_states, class_index, session_id)
@@ -4150,7 +4256,9 @@ class Runner:
                         self._refine_base_bank(state, extract_loader, semantic_support_loader, semantic_query_loader)
                         state["base_specialization_validation"] = base_specialization
                         state["base_adapter_initialization"] = base_adapter_initialization
-                        if self._uses_bilevel_calibration():
+                        if self._uses_semantic_relation_transfer():
+                            alpha, alpha_diagnostics = 0.0, {"method": "semantic_relation_transfer"}
+                        elif self._uses_bilevel_calibration():
                             alpha, alpha_diagnostics = 0.0, {"method": "bimc_fixed_weights"}
                         else:
                             alpha, alpha_diagnostics = self._calibrate_semantic_alpha(
@@ -4186,8 +4294,12 @@ class Runner:
                 )
                 # Task offsets are deliberately absent from prediction. Keep a
                 # zero-valued compatibility field for old checkpoint readers.
-                merged = (self._bilevel_classifier(state_dict_list) if self._uses_bilevel_calibration()
-                          else self.merge_dicts(state_dict_list))
+                if self._uses_semantic_relation_transfer():
+                    merged = self._semantic_relation_classifier(state_dict_list)
+                elif self._uses_bilevel_calibration():
+                    merged = self._bilevel_classifier(state_dict_list)
+                else:
+                    merged = self.merge_dicts(state_dict_list)
                 final_routing = {}
                 if use_moe:
                     final_routing = self._routing_diagnostics(
@@ -4285,6 +4397,8 @@ class Runner:
             "feature_space_versions": 1,
             "global": True,
         }
+        if "prototype_calibration" in state_dict:
+            result["prototype_classifier"]["calibration"] = state_dict["prototype_calibration"]
         return result
 
     def parse_batch(self, batch):

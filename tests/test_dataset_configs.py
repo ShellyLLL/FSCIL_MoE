@@ -15,7 +15,11 @@ class DatasetConfigTests(unittest.TestCase):
                 self.assertEqual((cfg.DATASET.NUM_CLASSES, cfg.DATASET.NUM_INIT_CLS,
                                   cfg.DATASET.NUM_INC_CLS, cfg.DATASET.NUM_INC_SHOT), (100, 60, 5, 5))
                 self.assertTrue(options.VISUAL_MOE.ENABLE)
-                self.assertTrue(options.VISUAL_MOE.BILEVEL_CALIBRATION)
+                self.assertFalse(options.VISUAL_MOE.BILEVEL_CALIBRATION)
+                self.assertTrue(options.PCDMOE.SEMANTIC_RELATION_TRANSFER)
+                self.assertGreater(options.PCDMOE.BASE_SEMANTIC_CE_WEIGHT, 0)
+                self.assertGreater(options.PCDMOE.BASE_VISUAL_GEOMETRY_WEIGHT, 0)
+                self.assertFalse(options.PCDMOE.SEMANTIC_EPISODES)
                 self.assertFalse(options.VISUAL_MOE.FEATURE_SPACE_HARD_ADMISSION)
                 self.assertTrue(options.PCDMOE.ROBUST_RD)
                 self.assertEqual(options.PCDMOE.META_EPISODES, 64)

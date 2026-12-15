@@ -2,13 +2,46 @@ import unittest
 from types import SimpleNamespace
 
 import torch
+import torch.nn.functional as F
 
 from models.bimc import BiMC
 from models.clip.model import VisionTransformer, VisualMoEAdapter
 from models.pcdmoe import capture_birth_targets, fit_expert_template, replay_birth_loss, session_threshold
+from models.pcdmoe import fit_visual_relation_weight, semantic_relation_graph, transfer_visual_prototypes
 
 
 class PCDMoETests(unittest.TestCase):
+    def test_semantic_graph_projects_visual_nodes_with_signed_cosines(self):
+        text = torch.tensor([[2., 0.], [-3., 4.]])
+        expected_graph = torch.tensor([[2., -.6], [-.6, 2.]]) / 1.4
+        graph = semantic_relation_graph(text)
+        torch.testing.assert_close(graph, expected_graph)
+        visual = torch.tensor([[1., 0., 0.], [0., 0., 1.]])
+        weight = torch.tensor([[0., 1., 0.], [1., 0., 0.], [0., 1., 1.]])
+        expected = torch.tensor([[0., 1., 0.], [0., 1., 2. / 1.4]])
+        torch.testing.assert_close(transfer_visual_prototypes(visual, graph, weight), expected)
+
+        signed_text = torch.tensor([[1., 0.], [-1., 0.], [-1., 0.], [-1., 0.]])
+        signed = semantic_relation_graph(signed_text)
+        self.assertTrue(torch.isfinite(signed).all())
+        torch.testing.assert_close(signed, signed.T)
+
+    def test_relation_weight_learns_using_base_visual_training_labels(self):
+        text = torch.tensor([[1., 0.], [.8, .6]])
+        visual = torch.eye(2)
+        features = torch.tensor([[1., .2], [.3, 1.], [1., .3], [.25, 1.]])
+        labels = torch.tensor([0, 1, 0, 1])
+        graph = semantic_relation_graph(text)
+
+        def loss(weight):
+            bank = transfer_visual_prototypes(visual, graph, weight)
+            return F.cross_entropy(5.0 * (F.normalize(features, dim=-1) @ F.normalize(bank, dim=-1).T), labels)
+
+        weight = fit_visual_relation_weight(features, labels, visual, text, epochs=6,
+                                           lr=.1, batch_size=4, scale=5.0)
+        self.assertFalse(weight.requires_grad)
+        self.assertLess(float(loss(weight)), float(loss(torch.eye(2))))
+
     def test_one_outlier_cannot_trigger_five_shot_but_one_shot_can(self):
         class Adapter:
             num_experts = 2

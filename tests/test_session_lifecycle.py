@@ -113,6 +113,39 @@ class CheckpointSourceIdentityTests(unittest.TestCase):
 
 
 class SessionLifecycleTests(unittest.TestCase):
+    def test_base_training_fits_relation_weight_with_frozen_moe(self):
+        settings = SimpleNamespace(SEMANTIC_RELATION_TRANSFER=True, BASE_SEMANTIC_CE_WEIGHT=.5,
+                                   BASE_VISUAL_GEOMETRY_WEIGHT=1.0, RELATION_EPOCHS=2,
+                                   RELATION_LR=.03, PROTOTYPE_VIEWS=2)
+        cfg = SimpleNamespace(
+            TRAINER=SimpleNamespace(BiMC=SimpleNamespace(
+                VISUAL_MOE=SimpleNamespace(ENABLE=True, NUM_BASE_EXPERTS=2), PCDMOE=settings,
+                OPTIM=SimpleNamespace(BASE_EPOCHS=1), LOSS=SimpleNamespace(),
+                INCREMENTAL=SimpleNamespace(LOGIT_SCALE=5.0))),
+            DATALOADER=SimpleNamespace(TRAIN=SimpleNamespace(BATCH_SIZE_BASE=8)),
+        )
+        model = BiMC.__new__(BiMC)
+        nn.Module.__init__(model)
+        model.cfg, model.device, model.clip_model = cfg, torch.device("cpu"), TinyCLIP()
+        model.clip_model.logit_scale = nn.Parameter(torch.tensor(2.0))
+        model._apply_freeze_policy()
+        runner = Runner.__new__(Runner)
+        runner.cfg, runner.device = cfg, model.device
+        runner.model = runner.model_without_dp = model
+        support = [make_batch(0, torch.eye(8)[0], 10), make_batch(1, torch.eye(8)[1], 20)]
+        state = {"class_ids": torch.arange(2), "reference_image_proto": torch.eye(8)[:2],
+                 "text_features": F.normalize(torch.eye(8)[:2] + .3, dim=-1)}
+        # RD training has its own lifecycle coverage below.
+        runner._train_base_descriptors = lambda *args: None
+        runner.train_base_task(state, support, support)
+        model.eval()
+        runner._refine_base_bank(state, support, None, None)
+        self.assertEqual(state["support_count"].tolist(), [8, 8])
+        self.assertEqual(state["prototype_calibration"], "semantic_relation_transfer")
+        self.assertFalse(state["visual_relation_weight"].requires_grad)
+        self.assertFalse(torch.equal(state["visual_relation_weight"], torch.eye(8)))
+        self.assertIsNone(model.clip_model.logit_scale.grad)
+
     def test_large_base_anchor_selection_is_bounded_and_uses_same_hash_rule(self):
         import numpy as np
         import hashlib
@@ -142,6 +175,11 @@ class SessionLifecycleTests(unittest.TestCase):
         self.assertEqual(sum(count),4)
 
     def test_base_to_incremental_session_trains_migrated_experts_and_freezes(self):
+        for use_relation in (False, True):
+            with self.subTest(semantic_relation_transfer=use_relation):
+                self._check_base_to_incremental_session(use_relation)
+
+    def _check_base_to_incremental_session(self, use_relation):
         torch.manual_seed(23)
         optim = SimpleNamespace(
             BASE_DESCRIPTOR_EPOCHS=8, LR_DESCRIPTOR=0.01,
@@ -164,6 +202,7 @@ class SessionLifecycleTests(unittest.TestCase):
         cfg = SimpleNamespace(
             TRAINER=SimpleNamespace(BiMC=SimpleNamespace(
                 VISUAL_MOE=moe, OPTIM=optim, INCREMENTAL=inc,
+                PCDMOE=SimpleNamespace(SEMANTIC_RELATION_TRANSFER=use_relation),
             )),
             DATASET=SimpleNamespace(NUM_INC_CLS=2),
             SEED=1,
@@ -215,6 +254,30 @@ class SessionLifecycleTests(unittest.TestCase):
             "final_feature_anchors": runner._collect_final_feature_anchors([base], 0),
             "creation_session": 0,
         }
+        if use_relation:
+            base_state["visual_relation_weight"] = torch.eye(8)
+
+            def build_frozen_stats(names, loader, class_ids):
+                runner._assert_moe_frozen("test Support feature extraction")
+                self.assertFalse(model.training)
+                return build_stats(names, loader, class_ids)
+
+            model.build_task_statistics = build_frozen_stats
+
+        def check_graph(result, historical_states, class_ids, support):
+            if not use_relation:
+                return
+            state = result["task_state"]
+            self.assertEqual(state["prototype_calibration"], "semantic_relation_transfer")
+            self.assertIsNone(result["semantic_prototype"])
+            expected = model.build_support_prototypes(support, class_ids)["visual_prototypes"]
+            torch.testing.assert_close(state["image_proto"], expected)
+            merged = runner._semantic_relation_classifier(historical_states + [state])
+            all_ids = torch.cat([item["class_ids"] for item in historical_states] + [state["class_ids"]])
+            torch.testing.assert_close(merged["class_ids"], all_ids.sort().values)
+            torch.testing.assert_close(merged["image_proto"],
+                                       torch.cat([item["image_proto"] for item in historical_states] + [expected]).relu())
+            self.assertNotIn("text_features", merged)
 
         # A REUSE-only Session must preserve the original five-shot prototype
         # exactly; it must not replace it with the compact feature-anchor mean.
@@ -223,17 +286,16 @@ class SessionLifecycleTests(unittest.TestCase):
             count = int(feature_map[int(block_idx)]["cls_in"].size(0))
             return LayerExpansionDecision(int(block_idx), False, 0.2, 1.0, 0, count)
         model.plan_layer_expansion = force_reuse.__get__(model, BiMC)
+        support = [make_batch(1, torch.tensor([0.,1.,0.,0.,0.,0.,0.,0.]), 20),
+                   make_batch(2, torch.tensor([0.,0.,1.,0.,0.,0.,0.,0.]), 30)]
         reuse_result = runner.train_incremental_task(
-            1, [make_batch(1, torch.tensor([0.,1.,0.,0.,0.,0.,0.,0.]), 20),
-                make_batch(2, torch.tensor([0.,0.,1.,0.,0.,0.,0.,0.]), 30)],
-            [make_batch(1, torch.tensor([0.,1.,0.,0.,0.,0.,0.,0.]), 20),
-             make_batch(2, torch.tensor([0.,0.,1.,0.,0.,0.,0.,0.]), 30)],
-            [1,2], ["novel_a", "novel_b"], [base_state],
+            1, support, support, [1,2], ["novel_a", "novel_b"], [base_state],
         )
         self.assertEqual(len(reuse_result["expanded"]), 0)
         self.assertEqual(len(reuse_result["reused"]), 2)
         torch.testing.assert_close(base_state["image_proto"], original_base_prototype, rtol=0, atol=0)
         self.assertNotIn("refreshed_old_states", reuse_result)
+        check_graph(reuse_result, [base_state], [1, 2], support)
 
         # Force the two layer decisions only in this integration test; the
         # numeric Session-mean Z boundary is independently tested in unit tests.
@@ -249,7 +311,8 @@ class SessionLifecycleTests(unittest.TestCase):
             return LayerExpansionDecision(int(block_idx), True, 2.0, 1.0, 0, count)
         model.plan_layer_expansion = force_expand.__get__(model, BiMC)
 
-        cfg.TRAINER.BiMC.PCDMOE = SimpleNamespace(ROBUST_RD=True, ACTIVATION_WEIGHT=0.0)
+        cfg.TRAINER.BiMC.PCDMOE.ROBUST_RD = True
+        cfg.TRAINER.BiMC.PCDMOE.ACTIVATION_WEIGHT = 0.0
         moe.FEATURE_SPACE_HARD_ADMISSION = False
         runner.data_manager = SimpleNamespace(get_base_source_dataloader=lambda: None)
         runner._base_reference_feature_diagnostics = lambda _: {
@@ -276,6 +339,7 @@ class SessionLifecycleTests(unittest.TestCase):
         self.assertEqual(result["task_state"]["class_ids"].tolist(), [1,2])
         torch.testing.assert_close(base_state["image_proto"], original_base_prototype, rtol=0, atol=0)
         self.assertNotIn("refreshed_old_states", result)
+        check_graph(result, [base_state], [1, 2], [novel_a, novel_b])
         self.assertTrue(all(
             item["expert_anchor_id"] == item["descriptor_anchor_id"]
             for item in result["expanded"]
@@ -322,6 +386,7 @@ class SessionLifecycleTests(unittest.TestCase):
         self.assertEqual(len(result2["expanded"]), 2)
         self.assertTrue(all(item["expert_anchor_id"] == 2 for item in result2["expanded"]))
         self.assertTrue(all(item["descriptor_anchor_id"] == 2 for item in result2["expanded"]))
+        check_graph(result2, [base_state, result["task_state"]], [3, 4], [novel_c, novel_d])
         for history in result2["training"].values():
             self.assertEqual(history["historical_anchor_source"], "replayed_current_upstream_adapters")
             self.assertEqual(history["historical_anchor_sample_count"], 6)

@@ -21,7 +21,7 @@ SEED: 1
 TRAINER:
   BiMC:
     CHECKPOINT:
-      DIR: checkpoints/pcmoe_miniimagenet_bimc
+      DIR: checkpoints/pcmoe_miniimagenet_relation
       ENABLE: true
       RESUME: ''
       SAVE_EVERY_SESSION: true
@@ -55,6 +55,8 @@ TRAINER:
       LR_INCREMENTAL_ROUTER: 0.0003
       WEIGHT_DECAY: 0.0001
     PCDMOE:
+      BASE_VISUAL_GEOMETRY_WEIGHT: 1.0
+      SEMANTIC_RELATION_TRANSFER: true
       ACTIVATION_TARGET_MASS: 0.1
       ACTIVATION_WEIGHT: 0.05
       BASE_BANK_REFINEMENT: true
@@ -72,8 +74,6 @@ TRAINER:
       RD_QUANTILE: 0.95
       RD_RESPONSIBILITY_TEMPERATURE: 0.5
       ROBUST_RD: true
-      SEMANTIC_EPISODES: true
-      PURE_VISUAL_BANK: true
       PROTOTYPE_VIEWS: 2
       CLASS_HELDOUT_RECIPE: ''
       BASE_TRANSFER_ENABLE: false
@@ -85,6 +85,7 @@ TRAINER:
       CHECK_FINAL_PD: false
     PREC: amp
     VISUAL_MOE:
+      BILEVEL_CALIBRATION: false
       BASE_REDUCTION: 4
       BASE_SCALE_INIT: 0.5
       DESCRIPTOR_BUFFER_SIZE: 500

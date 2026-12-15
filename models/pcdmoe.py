@@ -309,6 +309,44 @@ def metric_unit(features, metric):
     return F.normalize(features, dim=-1)
 
 
+def semantic_relation_graph(text_prototypes):
+    """Symmetrically normalize the class-name cosine graph with self-loops."""
+    text = F.normalize(text_prototypes.detach().float(), dim=-1)
+    adjacency = text @ text.T + torch.eye(len(text), device=text.device, dtype=text.dtype)
+    degree = adjacency.sum(dim=1)
+    # Signed cosine can give a non-positive row sum. In that case use the
+    # absolute degree for that node so its normalization stays real.
+    degree = torch.where(degree > 1e-6, degree, adjacency.abs().sum(dim=1))
+    inverse_root = degree.rsqrt()
+    return inverse_root[:, None] * adjacency * inverse_root[None, :]
+
+
+def transfer_visual_prototypes(visual, graph, weight):
+    """Apply the graph to visual nodes, then project within the visual space."""
+    return F.relu((graph @ visual.float()) @ weight)
+
+
+def fit_visual_relation_weight(features, labels, visual, text, *, epochs, lr, batch_size, scale):
+    """Fit W_v with labeled Base training features and the global cosine classifier."""
+    graph = semantic_relation_graph(text)
+    features = F.normalize(features.detach().float(), dim=-1)
+    visual = visual.detach().float()
+    weight = nn.Parameter(torch.eye(visual.size(1), device=visual.device))
+    optimizer = torch.optim.AdamW([weight], lr=lr, weight_decay=0.0)
+    for _ in range(epochs):
+        for rows in torch.randperm(len(labels), device=labels.device).split(batch_size):
+            optimizer.zero_grad(set_to_none=True)
+            prototypes = F.normalize(transfer_visual_prototypes(visual, graph, weight), dim=-1)
+            loss = F.cross_entropy(scale * (features[rows] @ prototypes.T), labels[rows])
+            if not torch.isfinite(loss):
+                raise FloatingPointError("Non-finite Base visual relation objective.")
+            loss.backward()
+            optimizer.step()
+    if not torch.isfinite(weight).all():
+        raise FloatingPointError("Non-finite visual relation weights.")
+    return weight.detach().cpu()
+
+
 @torch.no_grad()
 def select_base_bank(features, labels, validation, validation_labels, text, descriptions):
     """Select the Base prototype recipe using held-out training sources only."""
