@@ -3,6 +3,7 @@ name: FSCIL unit tests
 on:
   push:
     branches:
+      - dev
       - feature/fscil-ae-driven-unified-moe
       - feature/fscil-session1-diagnostics-hardening
       - codex/fscil-ae-unified-architecture-refactor
@@ -37,6 +38,8 @@ jobs:
 
       - name: Run unified MoE unit tests
         run: python -m unittest discover -s tests -p "test_risk_guided_moe.py" -v
+      - name: Run PC-MoE unit tests
+        run: python -m unittest discover -s tests -p "test_pcdmoe.py" -v
 
       - name: Run Session-1 diagnostic unit tests
         run: python -m unittest discover -s tests -p "test_session1_diagnostics.py" -v
