@@ -390,7 +390,7 @@ class RDCalibrationTests(unittest.TestCase):
                 self.assertEqual(policy["session_statistic"], "max_class_min_historical_rd_median_z")
                 self.assertEqual(policy["expert_initialization"], "base_fomaml_layer_template")
                 self.assertEqual(policy["rd_validation"], "source_exclusive_base_support_class_medians")
-                self.assertEqual(policy["semantic_relation_transfer"]["version"], 3)
+                self.assertEqual(policy["semantic_relation_transfer"]["version"], 4)
                 report = runner._base_pcdmoe_thresholds(None, None, None)
                 self.assertEqual(report["thresholds"], {8: 1.75})
                 self.assertEqual(report["fold_calibration"], "disabled")

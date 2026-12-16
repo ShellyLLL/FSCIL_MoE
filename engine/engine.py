@@ -3124,6 +3124,27 @@ class Runner:
         if not (use_bilevel or use_relation or _cfg_value(self._pcdmoe(), "BASE_BANK_REFINEMENT", False)):
             return
         if use_relation:
+            self._assert_moe_frozen("Base visual relation fitting")
+        class_ids = state["class_ids"]
+        amp = torch.device(self.device).type == "cuda" and self.cfg.TRAINER.BiMC.PREC == "amp"
+
+        def collect(loader, mirror):
+            all_features, columns = [], []
+            for batch in loader:
+                images, labels = self.parse_batch(batch)
+                with torch.autocast(device_type=torch.device(self.device).type, enabled=amp):
+                    original = self.model_without_dp.extract_img_feature(images)
+                    mirrored = self.model_without_dp.extract_img_feature(images.flip(-1)) if mirror else None
+                features = F.normalize(original.float(), dim=-1)
+                if mirrored is not None:
+                    features = F.normalize(features + F.normalize(mirrored.float(), dim=-1), dim=-1)
+                all_features.append(features)
+                columns.append(self._targets_to_columns(labels, state))
+            return torch.cat(all_features), torch.cat(columns)
+
+        if not class_ids.numel():
+            raise ValueError("Base refinement requires a non-empty Base class bank.")
+        if use_relation:
             mirror = self.model_without_dp._prototype_view_count() == 2
             features, labels = collect(extract_loader, mirror=mirror)
             if fit_templates:
