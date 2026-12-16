@@ -1,5 +1,6 @@
 name: FSCIL unit tests
 # Keep PC-MoE metric-selection and Base-refit regressions covered on dev.
+# CI remains pinned to the repository's supported PyTorch 1.13.1 CPU test wheel.
 
 on:
   push:

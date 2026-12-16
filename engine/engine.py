@@ -3393,7 +3393,7 @@ class Runner:
             logit_scale = self.model_without_dp.clip_model.logit_scale.detach().float().exp()
             semantic_ce_weight = float(self._pcdmoe().BASE_SEMANTIC_CE_WEIGHT)
         amp = (transfer or use_relation) and torch.device(self.device).type == "cuda" and self.cfg.TRAINER.BiMC.PREC == "amp"
-        scaler = torch.amp.GradScaler("cuda", enabled=amp, init_scale=128.)
+        scaler = torch.cuda.amp.GradScaler(enabled=amp, init_scale=128.)
         optimizer = self.build_base_optimizer()
         trainable = [p for p in self.model_without_dp.parameters() if p.requires_grad]
         horizon = int(_cfg_value(self._pcdmoe(), "BASE_TRANSFER_SCHEDULE_EPOCHS", epochs)) if transfer else epochs
