@@ -7,8 +7,7 @@ import torch.nn.functional as F
 from models.bimc import BiMC
 from models.clip.model import VisionTransformer, VisualMoEAdapter
 from models.pcdmoe import capture_birth_targets, fit_expert_template, replay_birth_loss, session_threshold
-from models.pcdmoe import (fit_visual_relation_weight, select_shared_visual_metric,
-                           semantic_relation_graph, shared_visual_metric, transfer_visual_prototypes)
+from models.pcdmoe import fit_visual_relation_weight, semantic_relation_graph, transfer_visual_prototypes
 
 
 class PCDMoETests(unittest.TestCase):
@@ -60,46 +59,6 @@ class PCDMoETests(unittest.TestCase):
                                            lr=.1, batch_size=4, scale=5.0)
         self.assertFalse(weight.requires_grad)
         self.assertLess(float(loss(weight)), float(loss(torch.zeros_like(weight))))
-
-    def test_shared_metric_is_selected_on_class_heldout_base_support_query(self):
-        generator = torch.Generator().manual_seed(31)
-        class_count, dimension = 6, 16
-        centers = F.normalize(torch.randn(class_count, dimension, generator=generator), dim=-1)
-        feature_rows, support_rows, query_rows = [], [], []
-        feature_labels, support_labels, query_labels = [], [], []
-        for class_id in range(class_count):
-            feature_rows.append(F.normalize(
-                centers[class_id] + 0.12 * torch.randn(20, dimension, generator=generator), dim=-1))
-            support_rows.append(F.normalize(
-                centers[class_id] + 0.12 * torch.randn(5, dimension, generator=generator), dim=-1))
-            query_rows.append(F.normalize(
-                centers[class_id] + 0.12 * torch.randn(5, dimension, generator=generator), dim=-1))
-            feature_labels.extend([class_id] * 20)
-            support_labels.extend([class_id] * 5)
-            query_labels.extend([class_id] * 5)
-        features = torch.cat(feature_rows)
-        labels = torch.tensor(feature_labels)
-        support = torch.cat(support_rows)
-        support_labels = torch.tensor(support_labels)
-        query = torch.cat(query_rows)
-        query_labels = torch.tensor(query_labels)
-
-        recipe = select_shared_visual_metric(
-            features, labels, support, support_labels, query, query_labels, way=2, seed=7,
-        )
-        self.assertEqual(recipe["family"], "shared_visual")
-        self.assertEqual(recipe["semantics"], "visual")
-        self.assertEqual(recipe["text_weight"], 0.0)
-        self.assertIn(recipe["power"], (0.0, 0.125, 0.25, 0.5, 0.75))
-        self.assertTrue(0.0 <= recipe["heldout_accuracy"] <= 1.0)
-        deployed = shared_visual_metric(
-            torch.cat((features, support, query)),
-            torch.cat((labels, support_labels, query_labels)),
-            recipe["power"], recipe["penalty"], recipe["centering"],
-        )
-        self.assertEqual(deployed["matrix"].shape, (dimension, dimension))
-        self.assertTrue(torch.isfinite(deployed["matrix"]).all())
-        self.assertTrue(torch.allclose(deployed["matrix"], deployed["matrix"].T, atol=1e-5))
 
     def test_one_outlier_cannot_trigger_five_shot_but_one_shot_can(self):
         class Adapter:

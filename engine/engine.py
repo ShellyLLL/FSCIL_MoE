@@ -448,7 +448,7 @@ class Runner:
                 "lr": option.RELATION_LR,
                 "batch_size": self.cfg.DATALOADER.TRAIN.BATCH_SIZE_BASE,
                 "prototype_views": option.PROTOTYPE_VIEWS,
-                "metric": "base_class_heldout_support_query_selected_shrinkage_whitening",
+                "metric": "within_class_shrinkage_whitening",
                 "expert_admission": bool(_cfg_value(moe, "FEATURE_SPACE_HARD_ADMISSION", False)),
             }
         return policy
@@ -3156,34 +3156,17 @@ class Runner:
                 state["semantic_calibration_alpha"] = 0.0
                 with torch.enable_grad():
                     self._base_pcdmoe_templates(state, support_loader, query_loader)
-
-            # Select the shared metric on class-heldout Base pseudo-Sessions:
-            # historical classes use Base means, pseudo-novel classes use the
-            # configured-shot Support prototypes, and Query remains held out
-            # from each fold's covariance fit.
-            recipe = {
-                "family": "shared_visual", "power": 0.0, "penalty": 1.0,
-                "centering": 0.0, "text_weight": 0.0, "semantics": "visual",
-                "selection": "identity_fallback_no_base_support_query",
-                "heldout_accuracy": None,
-            }
             if support_loader is not None and query_loader is not None:
                 support, support_labels = collect(support_loader, mirror=mirror)
                 query, query_labels = collect(query_loader, mirror=mirror)
-                recipe = select_shared_visual_metric(
-                    features, labels, support, support_labels, query, query_labels,
-                    int(self.cfg.DATASET.NUM_INC_CLS), int(self.cfg.SEED),
-                )
-                recipe["selection"] = "class_heldout_base_support_query"
                 features = torch.cat((features, support, query))
                 labels = torch.cat((labels, support_labels, query_labels))
-
-            centers = F.normalize(torch.stack([
-                features[labels == index].mean(0) for index in range(len(class_ids))]), dim=-1)
-            metric = shared_visual_metric(
-                features, labels, power=float(recipe["power"]),
-                ridge=float(recipe["penalty"]), centering=float(recipe["centering"]),
-            )
+            centers = F.normalize(torch.stack([features[labels == index].mean(0)
+                                               for index in range(len(class_ids))]), dim=-1)
+            # A single regularized covariance from Base within-class residuals.
+            # Equal shrinkage toward the isotropic covariance keeps the
+            # transform well-conditioned without fitting to test classes.
+            metric = shared_visual_metric(features, labels, power=0.5, ridge=1.0, centering=0.0)
             settings = self._pcdmoe()
             with torch.enable_grad():
                 weight = fit_visual_relation_weight(
@@ -3192,22 +3175,14 @@ class Runner:
                     batch_size=int(self.cfg.DATALOADER.TRAIN.BATCH_SIZE_BASE),
                     scale=float(self.cfg.TRAINER.BiMC.INCREMENTAL.LOGIT_SCALE),
                 )
-            state.update(
-                image_proto=centers, base_visual_prior=centers, base_metric=metric,
-                visual_relation_weight=weight, prototype_calibration="semantic_relation_transfer",
-                base_bank_refinement=recipe,
-                support_count=torch.bincount(labels, minlength=len(class_ids)), sample_cnt=len(labels),
-            )
+            state.update(image_proto=centers, base_visual_prior=centers, base_metric=metric,
+                         visual_relation_weight=weight, prototype_calibration="semantic_relation_transfer",
+                         base_bank_refinement={"family": "shared_visual", "power": .5,
+                                               "penalty": 1.0, "centering": 0.0},
+                         support_count=torch.bincount(labels, minlength=len(class_ids)), sample_cnt=len(labels))
             self.model_without_dp.base_enhanced_visual_prototype = centers.detach().clone()
-            heldout = recipe.get("heldout_accuracy")
-            heldout_text = "n/a" if heldout is None else f"{100.0 * float(heldout):.2f}%"
-            print(
-                f"=> [Base-Visual-Metric] sources={len(labels)} classes={len(class_ids)} "
-                f"power={float(recipe['power']):.3f} penalty={float(recipe['penalty']):.3f} "
-                f"centering={float(recipe['centering']):.3f} pseudo_session_acc={heldout_text} "
-                f"views={self.model_without_dp._prototype_view_count()}",
-                flush=True,
-            )
+            print(f"=> [Base-Visual-Metric] sources={len(labels)} classes={len(class_ids)} "
+                  f"within_class_shrinkage=0.5 views={self.model_without_dp._prototype_view_count()}", flush=True)
             return
         if use_bilevel:
             mirror = self.model_without_dp._prototype_view_count() == 2
