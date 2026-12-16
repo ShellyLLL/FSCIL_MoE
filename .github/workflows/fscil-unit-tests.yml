@@ -1,4 +1,5 @@
 name: FSCIL unit tests
+# Keep PC-MoE metric-selection and Base-refit regressions covered on dev.
 
 on:
   push:
