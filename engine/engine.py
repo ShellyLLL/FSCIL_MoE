@@ -331,7 +331,7 @@ class Runner:
             "router": "single_softmax_over_all_historical_and_new_experts_on_adapted_layer_input",
             "routing_preservation": "frozen_historical_conditional_router_distribution_invariant_plus_new_expert_mass_penalty",
             "layer_feature_preservation": "full_softmax_mixture_delta_against_pre_expansion_historical_residual",
-            "feature_preservation": "frozen_prefix_replay_cosine_and_global_historical_prototype_accuracy_distillation_plus_hard_acceptance_gate",
+            "feature_preservation": "frozen_prefix_replay_cosine_and_global_historical_prototype_accuracy_distillation",
             "historical_prototypes": "immutable_original_support_prototypes",
             "prototype_calibration": "topk_base_semantic_retrieval_with_fixed_alpha_selected_by_independent_configured_shot_query",
             "semantic_alpha_selection": "base_train_disjoint_configured_shot_pseudo_incremental_support_query_grid_search",
@@ -347,7 +347,7 @@ class Runner:
             "descriptor_residual_rank": int(_cfg_value(moe, "DESCRIPTOR_RESIDUAL_RANK", 16)),
             "descriptor_denoise_scale": float(_cfg_value(moe, "DESCRIPTOR_DENOISE_SCALE", 0.05)),
             "descriptor_residual_weight": float(_cfg_value(moe, "DESCRIPTOR_RESIDUAL_WEIGHT", 1e-3)),
-            "incremental_gate_bias_init": float(_cfg_value(moe, "INCREMENTAL_GATE_BIAS_INIT", -4.0)),
+            "incremental_gate_bias_init": float(_cfg_value(moe, "INCREMENTAL_GATE_BIAS_INIT", -1.0)),
             "incremental_dropout": incremental_dropout,
             "semantic_temperature": float(_cfg_value(moe, "SEMANTIC_TEMPERATURE", 0.07)),
             "semantic_retrieval_top_k": int(_cfg_value(moe, "SEMANTIC_RETRIEVAL_TOP_K", 5)),
@@ -432,7 +432,7 @@ class Runner:
             self._validate_semantic_relation_config()
             policy["base_prototype"] = "full_base_training_visual_mean"
             if option.ROBUST_RD and option.ACTIVATION_WEIGHT > 0:
-                policy["router_initialization"] = "triggered_class_log_odds_with_historical_anchor_bound"
+                policy["router_initialization"] = "triggered_class_log_odds_with_robust_historical_quantile_bound"
             policy["base_lifecycle"] = "base_moe_then_rd_holdout_then_meta_then_full_base_classifier"
             policy["prototype_calibration"] = "semantic_graph_over_seen_visual_centers"
             policy["semantic_alpha_selection"] = "none"
@@ -441,14 +441,14 @@ class Runner:
                 policy["threshold_calibration"] = "base_class_novelty_quantile"
                 policy["session_statistic"] = "max_class_min_historical_rd_median_z"
             policy["semantic_relation_transfer"] = {
-                "version": 3,
+                "version": 4,
                 "base_semantic_ce_weight": option.BASE_SEMANTIC_CE_WEIGHT,
                 "base_visual_geometry_weight": option.BASE_VISUAL_GEOMETRY_WEIGHT,
                 "epochs": option.RELATION_EPOCHS,
                 "lr": option.RELATION_LR,
                 "batch_size": self.cfg.DATALOADER.TRAIN.BATCH_SIZE_BASE,
                 "prototype_views": option.PROTOTYPE_VIEWS,
-                "metric": "within_class_shrinkage_whitening",
+                "metric": "base_class_heldout_support_query_selected_shrinkage_whitening",
                 "expert_admission": bool(_cfg_value(moe, "FEATURE_SPACE_HARD_ADMISSION", False)),
             }
         return policy
@@ -822,29 +822,49 @@ class Runner:
         refit_base = False
         saved_relation = checkpoint_policy.get("semantic_relation_transfer") if isinstance(checkpoint_policy, dict) else None
         if (self._uses_semantic_relation_transfer() and isinstance(saved_relation, dict)
-                and saved_relation.get("version") in (1, 2)):
+                and saved_relation.get("version") in (1, 2, 3)):
             if completed_session != 0:
                 raise ValueError("Use the original session_00.pth to refit the visual relation transform.")
             legacy = copy.deepcopy(configured_policy)
             legacy["semantic_relation_transfer"]["version"] = saved_relation["version"]
-            legacy["semantic_relation_transfer"].pop("metric")
-            legacy["semantic_relation_transfer"].pop("expert_admission")
-            legacy["base_prototype"] = "base_training_visual_mean"
-            legacy["base_lifecycle"] = "base_moe_then_rd_holdout_then_relation_fit_then_meta"
-            if legacy.get("pcdmoe", {}).get("ROBUST_RD"):
-                legacy["session_statistic"] = "max_class_median_min_historical_rd_z"
-                if saved_relation["version"] == 2:
-                    legacy["rd_validation"] = "source_exclusive_base_class_medians"
-                    legacy["threshold_calibration"] = "base_class_median_quantile_adjusted_for_way"
-                else:
-                    legacy["rd_validation"] = "source_exclusive_base_reference_max"
-                    legacy["threshold_calibration"] = "base_source_exclusive_reference_holdout_max_of_per_sample_min_rd_z_per_layer"
-                if checkpoint_policy.get("threshold_calibration") == "class_heldout_quantile_under_false_trigger_budget":
-                    legacy.pop("router_initialization", None)
-                    legacy["base_lifecycle"] = "visual_mean_then_relation_fit_then_rd_then_meta"
-                    legacy["rd_validation"] = "class_heldout_fresh_rd_initialization_false_trigger_budget"
-                    legacy["threshold_calibration"] = "class_heldout_quantile_under_false_trigger_budget"
-                    legacy["pcdmoe"]["RD_CALIBRATION_FOLDS"] = 3
+            if saved_relation["version"] in (1, 2):
+                legacy["semantic_relation_transfer"].pop("metric")
+                legacy["semantic_relation_transfer"].pop("expert_admission")
+                legacy["base_prototype"] = "base_training_visual_mean"
+                legacy["base_lifecycle"] = "base_moe_then_rd_holdout_then_relation_fit_then_meta"
+                if legacy.get("pcdmoe", {}).get("ROBUST_RD"):
+                    legacy["session_statistic"] = "max_class_median_min_historical_rd_z"
+                    if saved_relation["version"] == 2:
+                        legacy["rd_validation"] = "source_exclusive_base_class_medians"
+                        legacy["threshold_calibration"] = "base_class_median_quantile_adjusted_for_way"
+                    else:
+                        legacy["rd_validation"] = "source_exclusive_base_reference_max"
+                        legacy["threshold_calibration"] = "base_source_exclusive_reference_holdout_max_of_per_sample_min_rd_z_per_layer"
+                    if checkpoint_policy.get("threshold_calibration") == "class_heldout_quantile_under_false_trigger_budget":
+                        legacy.pop("router_initialization", None)
+                        legacy["base_lifecycle"] = "visual_mean_then_relation_fit_then_rd_then_meta"
+                        legacy["rd_validation"] = "class_heldout_fresh_rd_initialization_false_trigger_budget"
+                        legacy["threshold_calibration"] = "class_heldout_quantile_under_false_trigger_budget"
+                        legacy["pcdmoe"]["RD_CALIBRATION_FOLDS"] = 3
+            else:
+                # Version 3 used fixed whitening and a hard post-training
+                # admission backoff. Refit only its Base state; never resume
+                # its already-expanded topology under the new contract.
+                legacy["semantic_relation_transfer"]["metric"] = "within_class_shrinkage_whitening"
+                legacy["semantic_relation_transfer"]["expert_admission"] = bool(
+                    saved_relation.get("expert_admission", True)
+                )
+                legacy["router_initialization"] = "triggered_class_log_odds_with_historical_anchor_bound"
+                legacy["feature_preservation"] = (
+                    "frozen_prefix_replay_cosine_and_global_historical_prototype_accuracy_distillation_plus_hard_acceptance_gate"
+                )
+                legacy["incremental_gate_bias_init"] = float(
+                    checkpoint_policy.get("incremental_gate_bias_init", -2.0)
+                )
+                if "pcdmoe" in legacy:
+                    legacy["pcdmoe"]["ACTIVATION_WEIGHT"] = float(
+                        checkpoint_policy.get("pcdmoe", {}).get("ACTIVATION_WEIGHT", 0.05)
+                    )
             refit_base = checkpoint_policy == legacy
             if refit_base and self._checkpoint_enabled() and path.resolve().parent == self._checkpoint_dir().resolve():
                 raise ValueError("Set TRAINER.BiMC.CHECKPOINT.DIR to a separate directory for the refitted Base.")
@@ -1027,6 +1047,7 @@ class Runner:
                         or any(not isinstance(v, torch.Tensor) or v.shape != tensors[k].shape
                                or not torch.isfinite(v).all() for k, v in template.items())):
                     raise ValueError(f"Invalid expert template for block {block}.")
+        full_relation_bank = (not refit_base or (isinstance(saved_relation, dict) and int(saved_relation.get("version", 0)) >= 3))
         checkpoint_class_ids = []
         checkpoint_support_sources = set()
         checkpoint_anchor_sources = set()
@@ -1200,7 +1221,7 @@ class Runner:
             )
             support_count = torch.as_tensor(state["support_count"], dtype=torch.long).reshape(-1)
             prototype_source_to_class = dict(state_source_to_class)
-            if session_index == 0 and relation_state and not refit_base:
+            if session_index == 0 and relation_state and full_relation_bank:
                 prototype_source_to_class = base_source_to_class
             if session_index == 0 and bool(_cfg_value(settings, "PURE_VISUAL_BANK", False)):
                 for source_id in stored_semantic_split["support_source_ids"]:
@@ -3103,27 +3124,6 @@ class Runner:
         if not (use_bilevel or use_relation or _cfg_value(self._pcdmoe(), "BASE_BANK_REFINEMENT", False)):
             return
         if use_relation:
-            self._assert_moe_frozen("Base visual relation fitting")
-        class_ids = state["class_ids"]
-        amp = torch.device(self.device).type == "cuda" and self.cfg.TRAINER.BiMC.PREC == "amp"
-
-        def collect(loader, mirror):
-            all_features, columns = [], []
-            for batch in loader:
-                images, labels = self.parse_batch(batch)
-                with torch.autocast(device_type=torch.device(self.device).type, enabled=amp):
-                    original = self.model_without_dp.extract_img_feature(images)
-                    mirrored = self.model_without_dp.extract_img_feature(images.flip(-1)) if mirror else None
-                features = F.normalize(original.float(), dim=-1)
-                if mirrored is not None:
-                    features = F.normalize(features + F.normalize(mirrored.float(), dim=-1), dim=-1)
-                all_features.append(features)
-                columns.append(self._targets_to_columns(labels, state))
-            return torch.cat(all_features), torch.cat(columns)
-
-        if not class_ids.numel():
-            raise ValueError("Base refinement requires a non-empty Base class bank.")
-        if use_relation:
             mirror = self.model_without_dp._prototype_view_count() == 2
             features, labels = collect(extract_loader, mirror=mirror)
             if fit_templates:
@@ -3135,17 +3135,34 @@ class Runner:
                 state["semantic_calibration_alpha"] = 0.0
                 with torch.enable_grad():
                     self._base_pcdmoe_templates(state, support_loader, query_loader)
+
+            # Select the shared metric on class-heldout Base pseudo-Sessions:
+            # historical classes use Base means, pseudo-novel classes use the
+            # configured-shot Support prototypes, and Query remains held out
+            # from each fold's covariance fit.
+            recipe = {
+                "family": "shared_visual", "power": 0.0, "penalty": 1.0,
+                "centering": 0.0, "text_weight": 0.0, "semantics": "visual",
+                "selection": "identity_fallback_no_base_support_query",
+                "heldout_accuracy": None,
+            }
             if support_loader is not None and query_loader is not None:
                 support, support_labels = collect(support_loader, mirror=mirror)
                 query, query_labels = collect(query_loader, mirror=mirror)
+                recipe = select_shared_visual_metric(
+                    features, labels, support, support_labels, query, query_labels,
+                    int(self.cfg.DATASET.NUM_INC_CLS), int(self.cfg.SEED),
+                )
+                recipe["selection"] = "class_heldout_base_support_query"
                 features = torch.cat((features, support, query))
                 labels = torch.cat((labels, support_labels, query_labels))
-            centers = F.normalize(torch.stack([features[labels == index].mean(0)
-                                               for index in range(len(class_ids))]), dim=-1)
-            # A single regularized covariance from Base within-class residuals.
-            # Equal shrinkage toward the isotropic covariance keeps the
-            # transform well-conditioned without fitting to test classes.
-            metric = shared_visual_metric(features, labels, power=0.5, ridge=1.0, centering=0.0)
+
+            centers = F.normalize(torch.stack([
+                features[labels == index].mean(0) for index in range(len(class_ids))]), dim=-1)
+            metric = shared_visual_metric(
+                features, labels, power=float(recipe["power"]),
+                ridge=float(recipe["penalty"]), centering=float(recipe["centering"]),
+            )
             settings = self._pcdmoe()
             with torch.enable_grad():
                 weight = fit_visual_relation_weight(
@@ -3154,14 +3171,22 @@ class Runner:
                     batch_size=int(self.cfg.DATALOADER.TRAIN.BATCH_SIZE_BASE),
                     scale=float(self.cfg.TRAINER.BiMC.INCREMENTAL.LOGIT_SCALE),
                 )
-            state.update(image_proto=centers, base_visual_prior=centers, base_metric=metric,
-                         visual_relation_weight=weight, prototype_calibration="semantic_relation_transfer",
-                         base_bank_refinement={"family": "shared_visual", "power": .5,
-                                               "penalty": 1.0, "centering": 0.0},
-                         support_count=torch.bincount(labels, minlength=len(class_ids)), sample_cnt=len(labels))
+            state.update(
+                image_proto=centers, base_visual_prior=centers, base_metric=metric,
+                visual_relation_weight=weight, prototype_calibration="semantic_relation_transfer",
+                base_bank_refinement=recipe,
+                support_count=torch.bincount(labels, minlength=len(class_ids)), sample_cnt=len(labels),
+            )
             self.model_without_dp.base_enhanced_visual_prototype = centers.detach().clone()
-            print(f"=> [Base-Visual-Metric] sources={len(labels)} classes={len(class_ids)} "
-                  f"within_class_shrinkage=0.5 views={self.model_without_dp._prototype_view_count()}", flush=True)
+            heldout = recipe.get("heldout_accuracy")
+            heldout_text = "n/a" if heldout is None else f"{100.0 * float(heldout):.2f}%"
+            print(
+                f"=> [Base-Visual-Metric] sources={len(labels)} classes={len(class_ids)} "
+                f"power={float(recipe['power']):.3f} penalty={float(recipe['penalty']):.3f} "
+                f"centering={float(recipe['centering']):.3f} pseudo_session_acc={heldout_text} "
+                f"views={self.model_without_dp._prototype_view_count()}",
+                flush=True,
+            )
             return
         if use_bilevel:
             mirror = self.model_without_dp._prototype_view_count() == 2
@@ -3470,7 +3495,7 @@ class Runner:
                     "Session diagnostics failed: historical class feature-anchor measurement is unavailable: "
                     f"{historical_feature_check.get('reason', 'unknown')}."
                 )
-            hard_admission = bool(_cfg_value(self._visual_moe_cfg(), "FEATURE_SPACE_HARD_ADMISSION", True))
+            hard_admission = bool(_cfg_value(self._visual_moe_cfg(), "FEATURE_SPACE_HARD_ADMISSION", False))
             if production_data_protocol and hard_admission and not feature_check.get("within_target", False):
                 raise RuntimeError(
                     "Session rejected: Base feature-space acceptance failed: "
@@ -4082,7 +4107,7 @@ class Runner:
             adapter.freeze_all()
             self._assert_moe_frozen(f"after sequential block {block_idx}")
             training[block_idx] = history
-            hard_admission = bool(_cfg_value(self._visual_moe_cfg(), "FEATURE_SPACE_HARD_ADMISSION", True))
+            hard_admission = bool(_cfg_value(self._visual_moe_cfg(), "FEATURE_SPACE_HARD_ADMISSION", False))
             if not all(torch.isfinite(param).all() for param in expert_parameters + router_parameters):
                 raise FloatingPointError(f"Block {block_idx} incremental parameters are non-finite.")
             if hard_admission and bool(_cfg_value(self._pcdmoe(), "ROBUST_RD", False)):
@@ -4187,7 +4212,7 @@ class Runner:
         )
         if options:
             state["deployment_prior_weight"] = prior_weight
-        if old_states and not bool(_cfg_value(visual_cfg, "FEATURE_SPACE_HARD_ADMISSION", True)):
+        if old_states and not bool(_cfg_value(visual_cfg, "FEATURE_SPACE_HARD_ADMISSION", False)):
             with torch.no_grad():
                 metric = old_states[0].get("base_metric")
                 raw_unit, fused_unit = (metric_unit(z, metric) for z in (raw, visual))

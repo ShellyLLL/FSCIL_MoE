@@ -162,6 +162,28 @@ class UnifiedDynamicMoETests(unittest.TestCase):
         self.assertTrue(torch.equal(adapter.routing_outputs(historical)[0], logits))
         self.assertFalse(any(p.requires_grad for p in adapter.parameters()))
 
+    def test_new_router_initialization_is_robust_to_a_single_historical_outlier(self):
+        adapter = ready_adapter()
+        adapter.add_expert(session_id=1, anchor_expert_id=0, gate_bias_init=-4)
+        adapter.freeze_all()
+        generator = torch.Generator().manual_seed(23)
+        historical = 0.01 * torch.randn(200, 8, generator=generator)
+        historical[-1, 0] = 5.0
+        triggered = 0.01 * torch.randn(10, 8, generator=generator)
+        triggered[:, 0] += 1.0
+        before_triggered = adapter.routing_outputs(triggered)[1][:, -1]
+        before_historical = adapter.routing_outputs(historical)[1][:, -1]
+
+        adapter.initialize_new_router(triggered, historical, 0.1)
+
+        after_triggered = adapter.routing_outputs(triggered)[1][:, -1]
+        after_historical = adapter.routing_outputs(historical)[1][:, -1]
+        self.assertGreater(float(after_triggered.mean()), float(before_triggered.mean()))
+        self.assertAlmostEqual(float(after_triggered.mean()), 0.1, delta=0.02)
+        self.assertLess(float(after_historical.mean()), 0.02)
+        increased = (after_historical > before_historical + 1e-7).float().mean()
+        self.assertLessEqual(float(increased), 0.06)
+
     def test_single_sample_triggers_session_expansion(self):
         a=ready_adapter(); a.set_expansion_threshold(1.)
         scores=torch.tensor([[.2,1.4],[.4,1.6],[1.2,1.3],[.8,2.]])

@@ -539,24 +539,38 @@ class VisualMoEAdapter(nn.Module):
 
     @torch.no_grad()
     def initialize_new_router(self, triggered, historical, target_mass):
-        """Raise the new column's log odds on separated Support, bounded by old anchors."""
+        """Raise new-column log odds on Support using a robust historical boundary."""
         if self.num_experts <= self.base_expert_count or not 0 < target_mass < 1:
             raise ValueError("Router initialization requires a new expert and a target in (0, 1).")
+        if (triggered.ndim != 2 or historical.ndim != 2
+                or triggered.size(1) != self.d_model or historical.size(1) != self.d_model
+                or triggered.size(0) == 0 or historical.size(0) == 0
+                or not torch.isfinite(triggered).all() or not torch.isfinite(historical).all()):
+            raise ValueError("Router initialization requires finite non-empty Support and historical [N, d_model] features.")
         logits, _ = self.routing_outputs(triggered)
         log_odds = logits[:, -1].float() - logits[:, :-1].float().logsumexp(dim=1)
         deficit = (np.log(target_mass / (1 - target_mass)) - log_odds.mean()).clamp_min(0)
-        # A shift proportional to (x @ direction - boundary) is non-positive
-        # at every historical anchor. Skip it when the means cannot separate.
-        direction = F.normalize(triggered.mean(0) - historical.mean(0), dim=0)
-        boundary = (historical @ direction).max()
-        gap = (triggered @ direction).mean() - boundary
-        if gap <= 0 or deficit <= 0:
+        direction_delta = triggered.float().mean(0) - historical.float().mean(0)
+        direction_norm = direction_delta.norm()
+        if direction_norm <= 1e-8 or deficit <= 0:
             return
-        # Bound the slope for almost overlapping layer-normalized inputs.
-        slope = deficit / gap.clamp_min(1.0)
+        direction = direction_delta / direction_norm
+        historical_projection = historical.float() @ direction
+        triggered_projection = triggered.float() @ direction
+        # A single extreme historical anchor must not suppress initialization
+        # for an otherwise separable novel Support distribution. The existing
+        # route/feature replay losses continue to constrain activation on old data.
+        boundary = torch.quantile(historical_projection, 0.95)
+        trigger_floor = torch.quantile(triggered_projection, 0.25)
+        gap = trigger_floor - boundary
+        if gap <= 1e-4:
+            return
+        # Match the target on the lower quartile of triggered Support while
+        # bounding the slope for nearly overlapping layer-normalized inputs.
+        slope = (deficit / gap.clamp_min(1e-4)).clamp(max=20.0)
         column = self.router.columns[-1]
-        column.weight.add_(slope * direction)
-        column.bias.sub_(slope * boundary)
+        column.weight.add_((slope * direction).to(column.weight))
+        column.bias.sub_((slope * boundary).to(column.bias))
 
     @staticmethod
     def _anchor_points(mean, variance):

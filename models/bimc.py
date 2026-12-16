@@ -465,7 +465,7 @@ class BiMC(nn.Module):
             session_id=session_id,
             anchor_expert_id=int(anchor_expert_id),
             descriptor_residual_rank=residual_rank,
-            gate_bias_init=float(getattr(moe_cfg, "INCREMENTAL_GATE_BIAS_INIT", -4.0)),
+            gate_bias_init=float(getattr(moe_cfg, "INCREMENTAL_GATE_BIAS_INIT", -1.0)),
             dropout=float(getattr(moe_cfg, "INCREMENTAL_DROPOUT", 0.0)),
         )
 
