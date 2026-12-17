@@ -141,6 +141,7 @@ def extend_cfg(cfg):
     cfg.TRAINER.BiMC.PCDMOE.BASE_TRANSFER_KD_WEIGHT = 0.5
     cfg.TRAINER.BiMC.PCDMOE.BASE_VISUAL_GEOMETRY_WEIGHT = 0.0
     cfg.TRAINER.BiMC.PCDMOE.SEMANTIC_RELATION_TRANSFER = False
+    cfg.TRAINER.BiMC.PCDMOE.SHOT_AWARE_PROTOTYPES = False
     cfg.TRAINER.BiMC.PCDMOE.BASE_SEMANTIC_CE_WEIGHT = 0.5
     cfg.TRAINER.BiMC.PCDMOE.RELATION_EPOCHS = 10
     cfg.TRAINER.BiMC.PCDMOE.RELATION_LR = 1e-3
@@ -209,10 +210,14 @@ def main():
     parser.add_argument('--data_cfg', type=str, required=True, help="Path to the data configuration file")
     parser.add_argument('--train_cfg', type=str, required=True, help="Path to the training configuration file")
     parser.add_argument('--resume', type=str, default='', help='Session checkpoint to resume from')
+    parser.add_argument('--score_v3', action='store_true',
+                        help='Compare visual centers on a frozen v3 --resume checkpoint without training')
     parser.add_argument('--support_manifest', type=str, default='', help='Optional fixed support manifest JSON')
     parser.add_argument('--end_session', type=int, default=-1, help='Stop after this FSCIL session')
     parser.add_argument('opts', nargs=argparse.REMAINDER, help='Additional KEY VALUE YACS overrides')
     args = parser.parse_args()
+    if args.score_v3 and (not args.resume or args.end_session >= 0):
+        parser.error("--score_v3 requires --resume and evaluates only its saved session")
     overrides = list(args.opts)
     if args.resume:
         overrides += ['TRAINER.BiMC.CHECKPOINT.RESUME', args.resume]
@@ -222,7 +227,7 @@ def main():
         overrides += ['TRAINER.BiMC.END_SESSION', str(args.end_session)]
     cfg = setup_cfg(args.data_cfg, args.train_cfg, overrides)
     if not cfg.TRAINER.BiMC.CHECKPOINT.ENABLE:
-        run_training(cfg)
+        run_training(cfg, score_v3=args.score_v3)
         return
     directory = Path(cfg.TRAINER.BiMC.CHECKPOINT.DIR)
     directory.mkdir(parents=True, exist_ok=True)
@@ -233,17 +238,40 @@ def main():
         print(f"=> DATASET.ROOT: {Path(cfg.DATASET.ROOT).resolve()}")
         print_args(cfg)
         try:
-            run_training(cfg)
+            run_training(cfg, score_v3=args.score_v3)
         except Exception:
             traceback.print_exc(file=log)
             raise
 
 
-def run_training(cfg):
+def run_training(cfg, *, score_v3=False):
     set_seed(cfg.SEED)
     set_gpu(cfg.DEVICE.GPU_ID)
     
     from engine.engine import Runner
+    if score_v3:
+        if not (cfg.TRAINER.BiMC.PCDMOE.SEMANTIC_RELATION_TRANSFER
+                and cfg.TRAINER.BiMC.PCDMOE.SHOT_AWARE_PROTOTYPES):
+            raise ValueError("--score_v3 requires a shot-aware PC-MoE configuration.")
+        # Restore with the original training policy. The read-only comparison
+        # must never resume optimization or write a new session checkpoint.
+        original = cfg.clone()
+        original.defrost()
+        original.TRAINER.BiMC.PCDMOE.SHOT_AWARE_PROTOTYPES = False
+        original.DATASET.SUPPORT_MANIFEST_AUTO_SAVE = False
+        original.freeze()
+        engine = Runner(original)
+        session = engine._resume_completed_session
+        if session < 1:
+            raise ValueError("--score_v3 requires an incremental v3 checkpoint.")
+        engine.model.eval()
+        engine.cfg = cfg
+        bank = engine._semantic_relation_classifier(engine._resume_state_dict_list)
+        result = engine.inference_task_bilevel(session, bank)
+        print(f"=> [Frozen-v3][S{session}] saved={engine.acc_list[-1]:.2f} "
+              f"graph={result['relation_diagnostics']['graph_acc']:.2f} "
+              f"shot_aware={result['mean_acc']:.2f}")
+        return
     engine = Runner(cfg)
     engine.run()
 

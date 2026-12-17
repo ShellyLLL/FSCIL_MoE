@@ -21,7 +21,7 @@ SEED: 1
 TRAINER:
   BiMC:
     CHECKPOINT:
-      DIR: checkpoints/pcmoe_miniimagenet_relation_v3
+      DIR: checkpoints/pcmoe_miniimagenet_relation_v5
       ENABLE: true
       RESUME: ''
       SAVE_EVERY_SESSION: true
@@ -57,6 +57,7 @@ TRAINER:
     PCDMOE:
       BASE_VISUAL_GEOMETRY_WEIGHT: 1.0
       SEMANTIC_RELATION_TRANSFER: true
+      SHOT_AWARE_PROTOTYPES: true
       ACTIVATION_TARGET_MASS: 0.1
       ACTIVATION_WEIGHT: 0.05
       BASE_BANK_REFINEMENT: true

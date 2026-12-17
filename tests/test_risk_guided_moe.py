@@ -865,6 +865,30 @@ class UnifiedDynamicMoETests(unittest.TestCase):
                 invalid_calibration_runner._load_resume_checkpoint_if_requested()
 
             if use_relation:
+                # The v5 policy accepts a v3 Base unchanged but must not mix
+                # results from two different incremental classifiers.
+                cfg.defrost()
+                cfg.TRAINER.BiMC.PCDMOE.SHOT_AWARE_PROTOTYPES = True
+                cfg.TRAINER.BiMC.CHECKPOINT.DIR = directory + "/v5"
+                cfg.TRAINER.BiMC.CHECKPOINT.RESUME = str(checkpoint)
+                cfg.freeze()
+                migrated = Runner.__new__(Runner)
+                migrated.cfg = cfg
+                migrated.model = migrated.model_without_dp = make_bimc(ready_adapter())
+                migrated.data_manager = FakeCheckpointDataManager()
+                migrated.device = torch.device("cpu")
+                migrated._load_resume_checkpoint_if_requested()
+                self.assertEqual(migrated._resume_completed_session, 0)
+                self.assertEqual(migrated.acc_list, [80.0])
+                for key in ("image_proto", "visual_relation_weight", "support_count"):
+                    self.assertTrue(torch.equal(migrated._resume_state_dict_list[0][key], base_state[key]))
+                cfg.defrost()
+                cfg.TRAINER.BiMC.CHECKPOINT.RESUME = directory + "/v3_inc.pth"
+                torch.save(resumed_payload, cfg.TRAINER.BiMC.CHECKPOINT.RESUME)
+                cfg.freeze()
+                with self.assertRaisesRegex(ValueError, "session_00"):
+                    migrated._load_resume_checkpoint_if_requested()
+
                 # Version 1 weights only have meaning under the old transform.
                 # Refit Base and discard the previous accuracy history.
                 cfg.defrost()

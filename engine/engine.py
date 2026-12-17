@@ -22,7 +22,8 @@ from models.pcdmoe import (build_base_bank, capture_birth_targets, class_medians
                           metric_unit, new_expert_activation_loss, rd_responsibilities, replay_birth_loss, select_base_bank, select_shared_visual_metric, shared_visual_metric, session_scores,
                           validate_birth_targets, load_class_heldout_recipe, base_transfer_objective,
                           reset_validation_descriptors, global_anchor_objective, base_visual_geometry_loss,
-                          fit_visual_relation_weight, semantic_relation_graph, transfer_visual_prototypes)
+                          balance_visual_prototypes, fit_visual_relation_weight, semantic_relation_graph,
+                          transfer_visual_prototypes)
 from utils.evaluator import AccuracyEvaluator
 
 
@@ -404,7 +405,8 @@ class Runner:
                 raise ValueError("Invalid PC-DMoE training or calibration settings.")
             policy["version"] = 29
             policy["pcdmoe"] = dict(option)
-            for key in ("SEMANTIC_RELATION_TRANSFER", "BASE_SEMANTIC_CE_WEIGHT", "RELATION_EPOCHS", "RELATION_LR"):
+            for key in ("SEMANTIC_RELATION_TRANSFER", "SHOT_AWARE_PROTOTYPES",
+                        "BASE_SEMANTIC_CE_WEIGHT", "RELATION_EPOCHS", "RELATION_LR"):
                 policy["pcdmoe"].pop(key, None)
             if not float(_cfg_value(option, "BASE_VISUAL_GEOMETRY_WEIGHT", 0.0)):
                 policy["pcdmoe"].pop("BASE_VISUAL_GEOMETRY_WEIGHT", None)
@@ -441,7 +443,7 @@ class Runner:
                 policy["threshold_calibration"] = "base_class_novelty_quantile"
                 policy["session_statistic"] = "max_class_min_historical_rd_median_z"
             policy["semantic_relation_transfer"] = {
-                "version": 3,
+                "version": 5 if _cfg_value(option, "SHOT_AWARE_PROTOTYPES", False) else 3,
                 "base_semantic_ce_weight": option.BASE_SEMANTIC_CE_WEIGHT,
                 "base_visual_geometry_weight": option.BASE_VISUAL_GEOMETRY_WEIGHT,
                 "epochs": option.RELATION_EPOCHS,
@@ -821,6 +823,16 @@ class Runner:
         # be refitted before any expansion or cross-session evaluation.
         refit_base = False
         saved_relation = checkpoint_policy.get("semantic_relation_transfer") if isinstance(checkpoint_policy, dict) else None
+        if (isinstance(saved_relation, dict) and saved_relation.get("version") == 3
+                and configured_policy.get("semantic_relation_transfer", {}).get("version") == 5):
+            # No correction is applied to Base rows. Reuse v3 S0 bit for bit,
+            # including its metric, graph, frozen encoder and accuracy history.
+            if completed_session != 0:
+                raise ValueError("Use v3 session_00.pth to replay shot-aware incremental classification.")
+            if self._checkpoint_enabled() and path.resolve().parent == self._checkpoint_dir().resolve():
+                raise ValueError("Set a separate TRAINER.BiMC.CHECKPOINT.DIR to preserve the v3 run.")
+            checkpoint_policy = copy.deepcopy(checkpoint_policy)
+            checkpoint_policy["semantic_relation_transfer"]["version"] = 5
         if (self._uses_semantic_relation_transfer() and isinstance(saved_relation, dict)
                 and saved_relation.get("version") in (1, 2)):
             if completed_session != 0:
@@ -1093,6 +1105,9 @@ class Runner:
                         raise ValueError("Checkpoint Base visual relation transform is invalid.")
                     if not refit_base and state.get("base_bank_refinement", {}).get("family") != "shared_visual":
                         raise ValueError("Checkpoint relation classifier is missing its shared visual metric.")
+                    if (not refit_base and _cfg_value(settings, "SHOT_AWARE_PROTOTYPES", False)
+                            and torch.count_nonzero(state["base_metric"]["center"])):
+                        raise ValueError("Shot-aware prototypes require the zero-centered v3 metric.")
             elif session_index == 0 and state.get("prototype_calibration") == "bimc":
                 if not self._uses_bilevel_calibration():
                     raise ValueError("A BiMC Base checkpoint requires BILEVEL_CALIBRATION.")
@@ -1988,6 +2003,7 @@ class Runner:
             weight = historical_states[0]["visual_relation_weight"].to(self.device)
             centers = transfer_visual_prototypes(
                 torch.cat(global_prototype_parts), semantic_relation_graph(text), weight, metric)
+            centers = self._balance_relation_bank(centers, historical_states)
             global_prototypes = metric_unit(centers, metric)
         else:
             global_prototypes = metric_unit(torch.cat(global_prototype_parts), metric)
@@ -2797,6 +2813,20 @@ class Runner:
               f"text_weight={self.cfg.DATASET.BETA} metric=cosine", flush=True)
         return {"class_ids": ids, "image_proto": bank, "prototype_calibration": "bimc"}
 
+    def _balance_relation_bank(self, bank, states, *, current_counts=None, order=None):
+        """Use the same row alignment for training, historical checks and deployment."""
+        if (not _cfg_value(self._pcdmoe(), "SHOT_AWARE_PROTOTYPES", False)
+                or (len(states) == 1 and current_counts is None)):
+            return bank
+        parts = [state["support_count"].to(bank).reshape(-1) for state in states]
+        if current_counts is not None:
+            parts.append(current_counts.to(bank).reshape(-1))
+        counts = torch.cat(parts)
+        is_base = torch.arange(len(counts), device=bank.device) < len(parts[0])
+        if order is not None:
+            counts, is_base = counts[order], is_base[order]
+        return balance_visual_prototypes(bank, counts, is_base, states[0])
+
     @torch.no_grad()
     def _semantic_relation_classifier(self, states):
         # Rebuild the graph over raw birth centers so earlier graph outputs
@@ -2807,21 +2837,29 @@ class Runner:
         graph = semantic_relation_graph(merged["text_features"])
         weight = states[0]["visual_relation_weight"].to(device=visual.device, dtype=torch.float32)
         metric = merged.get("base_metric")
-        bank = transfer_visual_prototypes(visual, graph, weight, metric)
+        graph_bank = transfer_visual_prototypes(visual, graph, weight, metric)
+        # merge_dicts sorts global IDs. Historical checks and training use
+        # concatenation order instead. Do not infer Base membership from IDs.
+        order = torch.cat([torch.as_tensor(s.get("class_ids", s.get("class_index")),
+                                           device=visual.device).reshape(-1) for s in states]).argsort()
+        bank = self._balance_relation_bank(graph_bank, states, order=order)
         raw = F.normalize(visual.float(), dim=-1)
-        projected = F.normalize(bank, dim=-1)
-        if not torch.isfinite(projected).all() or (projected.norm(dim=1) < 0.99).any():
+        projected = F.normalize(graph_bank, dim=-1)
+        if (not torch.isfinite(bank).all() or not torch.isfinite(projected).all()
+                or (projected.norm(dim=1) < 0.99).any()):
             raise FloatingPointError("Invalid visual center after relation transfer.")
         pairs = ~torch.eye(len(ids), dtype=torch.bool, device=ids.device)
         geometry = {
             "raw_pair_cos": float((raw @ raw.T)[pairs].mean()) if len(ids) > 1 else None,
             "graph_pair_cos": float((projected @ projected.T)[pairs].mean()) if len(ids) > 1 else None,
             "min_raw_graph_cos": float((raw * projected).sum(1).min()),
-            "min_metric_graph_cos": float((metric_unit(raw, metric) * metric_unit(bank, metric)).sum(1).min()),
+            "min_metric_graph_cos": float((metric_unit(raw, metric) * metric_unit(graph_bank, metric)).sum(1).min()),
+            "min_graph_final_cos": float((metric_unit(graph_bank, metric) * metric_unit(bank, metric)).sum(1).min()),
         }
         print(f"=> [Semantic-Relation] classes={ids.numel()} {json.dumps(geometry)}", flush=True)
         return {"class_ids": ids, "image_proto": bank, "prototype_calibration": "semantic_relation_transfer",
                 "base_metric": metric, "diagnostic_raw_centers": raw,
+                "diagnostic_graph_centers": graph_bank if bank is not graph_bank else None,
                 "prototype_views": int(_cfg_value(self._pcdmoe(), "PROTOTYPE_VIEWS", 1)),
                 "relation_geometry": geometry}
 
@@ -2871,6 +2909,7 @@ class Runner:
         if relation_graph is not None:
             weight = old_states[0]["visual_relation_weight"].to(self.device)
             global_full = transfer_visual_prototypes(global_full, relation_graph, weight, old_states[0]["base_metric"])
+            global_full = self._balance_relation_bank(global_full, old_states, current_counts=counts)
             novel = global_full[len(old_ids):]
         return {"classes": classes, "features": cache["features"].to(self.device),
                 "labels": cache["labels"].to(self.device), "source_ids": cache["source_ids"].to(self.device),
@@ -4582,6 +4621,10 @@ class Runner:
         raw_centers = state_dict.get("diagnostic_raw_centers")
         raw_scores = []
         metric_scores = []
+        graph_scores = []
+        graph_centers = state_dict.get("diagnostic_graph_centers")
+        if graph_centers is not None:
+            graph_centers = metric_unit(graph_centers, metric)
         raw_metric_centers = metric_unit(raw_centers, metric) if raw_centers is not None else None
         amp = torch.device(self.device).type == "cuda" and self.cfg.TRAINER.BiMC.PREC == "amp"
         for batch in tqdm(test_loader, desc=f"Global Prototype Eval {task_id}"):
@@ -4598,6 +4641,8 @@ class Runner:
             if raw_centers is not None:
                 raw_scores.append(100.0 * metric_unit(visual, None) @ raw_centers.T)
                 metric_scores.append(100.0 * features @ raw_metric_centers.T)
+                if graph_centers is not None:
+                    graph_scores.append(100.0 * features @ graph_centers.T)
             all_targets.append(labels)
         logits = torch.cat(all_logits, dim=0)
         targets = torch.cat(all_targets, dim=0)
@@ -4607,10 +4652,16 @@ class Runner:
             # never affect checkpoint selection, training or prediction.
             raw = self.evaluator.calc_accuracy(torch.cat(raw_scores), targets, task_id, class_ids=class_ids)
             whitened = self.evaluator.calc_accuracy(torch.cat(metric_scores), targets, task_id, class_ids=class_ids)
+            graph = (self.evaluator.calc_accuracy(torch.cat(graph_scores), targets, task_id, class_ids=class_ids)
+                     if graph_scores else result)
             comparison = {
-                "raw_acc": float(raw["mean_acc"]), "graph_acc": float(result["mean_acc"]),
+                "raw_acc": float(raw["mean_acc"]), "graph_acc": float(graph["mean_acc"]),
+                "final_acc": float(result["mean_acc"]),
+                "graph_task_acc": [float(v) for v in graph["task_acc"]],
+                "final_task_acc": [float(v) for v in result["task_acc"]],
+                "shot_delta_pp": round(float(result["mean_acc"] - graph["mean_acc"]), 2),
                 "metric_acc": float(whitened["mean_acc"]),
-                "graph_delta_pp": round(float(result["mean_acc"] - whitened["mean_acc"]), 2),
+                "graph_delta_pp": round(float(graph["mean_acc"] - whitened["mean_acc"]), 2),
                 "delta_pp": round(float(result["mean_acc"] - raw["mean_acc"]), 2),
                 "raw_task_acc": [float(value) for value in raw["task_acc"]],
                 "metric_task_acc": [float(value) for value in whitened["task_acc"]],

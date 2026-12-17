@@ -59,6 +59,7 @@ TRAINER:
     PCDMOE:
       BASE_VISUAL_GEOMETRY_WEIGHT: 1.0
       SEMANTIC_RELATION_TRANSFER: true
+      SHOT_AWARE_PROTOTYPES: true
       ROBUST_RD: True
       RD_QUANTILE: 0.95
       ACTIVATION_WEIGHT: 0.05
@@ -92,7 +93,7 @@ TRAINER:
 
     CHECKPOINT:
       ENABLE: True
-      DIR: "checkpoints/pcmoe_relation_v3"
+      DIR: "checkpoints/pcmoe_relation_v5"
       RESUME: ""
       SAVE_EVERY_SESSION: True
 

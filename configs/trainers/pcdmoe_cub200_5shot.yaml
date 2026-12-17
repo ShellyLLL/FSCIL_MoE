@@ -54,6 +54,7 @@ TRAINER:
       FEATURE_SPACE_ANCHOR_BATCH_SIZE: 16
     PCDMOE:
       SEMANTIC_RELATION_TRANSFER: true
+      SHOT_AWARE_PROTOTYPES: true
       BASE_VISUAL_GEOMETRY_WEIGHT: 1.0
       ROBUST_RD: true
       RD_QUANTILE: 0.95
@@ -106,7 +107,7 @@ TRAINER:
       MIN_FINAL_AA: 80.12909
     CHECKPOINT:
       ENABLE: true
-      DIR: checkpoints/pcmoe_cub200_relation_v3
+      DIR: checkpoints/pcmoe_cub200_relation_v5
       RESUME: ''
       SAVE_EVERY_SESSION: true
     OPTIM:

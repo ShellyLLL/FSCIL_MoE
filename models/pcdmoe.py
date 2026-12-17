@@ -355,6 +355,57 @@ def transfer_visual_prototypes(visual, graph, weight, metric=None):
     return nodes + delta
 
 
+@torch.no_grad()
+def balance_visual_prototypes(bank, counts, is_base, base):
+    """Match the dispersion of noisy means to the full-data Base reference.
+
+    The v3 checkpoint retains visual anchors, independent image counts and
+    the zero-centered linear metric. All estimates use only those Base data.
+    Return centers in the original coordinates so metric_unit still applies
+    exactly once. Neither the input bank nor the stored birth states change.
+    """
+    matrix = base["base_metric"]["matrix"].to(bank)
+    centers = base["image_proto"].to(bank)
+    reference_counts = base["support_count"].to(bank).reshape(-1)
+    anchors = base["final_feature_anchors"]
+    features = anchors["final_features"].to(bank)
+    labels = anchors["labels"].to(bank.device).reshape(-1)
+    if counts.shape != (len(bank),) or is_base.shape != counts.shape:
+        raise ValueError("Support counts and Base mask must align with graph rows.")
+    if len(centers) < 2:
+        return bank
+
+    # Unit vectors in the shared metric, represented before multiplying by M.
+    # Hence the mean below maps to the mean of the whitened unit directions.
+    norms = (centers @ matrix).norm(dim=-1, keepdim=True).clamp_min(1e-8)
+    normalized = centers / norms
+    prior = normalized.mean(dim=0, keepdim=True)
+    spread = ((normalized - prior) @ matrix).square().sum(-1).mean()
+
+    # Pooled within-class trace from the frozen, class-balanced anchor set.
+    # A pair contributes half its squared distance. Singletons add no df.
+    projected = F.normalize(features @ matrix, dim=-1)
+    ids = base["class_ids"].to(bank.device).reshape(-1)
+    membership = (ids[:, None] == labels[None, :]).to(bank.dtype)
+    sizes = membership.sum(1, keepdim=True)
+    means = membership @ projected / sizes.clamp_min(1)
+    residuals = projected - membership.T @ means
+    within = residuals.square().sum() / (sizes - 1).clamp_min(0).sum().clamp_min(1)
+    inverse_n = reference_counts.reciprocal().mean()
+    # Estimate squared length of a Base sample mean on the unit sphere.
+    mean_energy = (1 - within * (1 - inverse_n)).clamp_min(0)
+    between = spread * mean_energy
+    excess = (counts.to(bank).reciprocal() - inverse_n).clamp_min(0)
+    ratio = within * excess / between.clamp_min(1e-8)
+    # Contract deviations by 1/sqrt(1 + ratio). The common positive
+    # multiplier cancels in cosine, leaving only the shift along the prior.
+    shift = torch.sqrt(1 + ratio) - 1
+    shift = torch.where(is_base | (between <= 1e-8), 0., shift)
+    # Bound this separate sampling correction to 10% in scoring space.
+    shift = shift / (10 * shift * (prior @ matrix).norm()).clamp_min(1)
+    return bank + (bank @ matrix).norm(dim=-1, keepdim=True) * shift[:, None] * prior
+
+
 def fit_visual_relation_weight(features, labels, visual, text, *, epochs, lr, batch_size, scale, metric=None):
     """Fit W_v with labeled Base training features and the global cosine classifier."""
     graph = semantic_relation_graph(text.to(visual.device))
