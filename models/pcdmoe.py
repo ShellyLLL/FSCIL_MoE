@@ -323,6 +323,29 @@ def metric_unit(features, metric):
     return F.normalize(features, dim=-1)
 
 
+@torch.no_grad()
+def base_visual_direction(base_centers, metric):
+    """Class-balanced common direction, estimated once from raw Base means."""
+    directions = metric_unit(base_centers, metric)
+    if directions.ndim != 2 or not len(directions) or not torch.isfinite(directions).all():
+        raise ValueError("Expected a finite nonempty Base prototype matrix.")
+    mean = directions.mean(dim=0)
+    # A single class or identical prototypes do not define a contrast.
+    if len(directions) < 2 or mean.square().sum() >= 1 - 1e-6:
+        return torch.zeros_like(mean)
+    return mean
+
+
+def deployment_unit(unit_features, direction):
+    """Apply the same rank-one metric to whitened queries and prototypes."""
+    if direction is None:
+        return unit_features
+    # Do not unit-normalize the mean. Along its axis the retained scale
+    # equals 1 - ||mean||^2, the dispersion of unit Base class directions.
+    residual = unit_features - (unit_features @ direction[:, None]) * direction
+    return F.normalize(residual, dim=-1)
+
+
 def semantic_relation_graph(text_prototypes):
     """Symmetrically normalize the class-name cosine graph with self-loops."""
     text = F.normalize(text_prototypes.detach().float(), dim=-1)

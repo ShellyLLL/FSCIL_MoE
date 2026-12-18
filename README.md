@@ -22,7 +22,7 @@ After RD fitting, the runner initializes only the new router column towards the 
 
 FOMAML uses class centers from the Base training partition. Once its templates are frozen, the runner pools all Base training images, including the images reserved for Base Support and Query. It estimates a single visual metric from within-class covariance $\Sigma$. Whitening uses $\frac{1}{2}\Sigma + \frac{1}{2}\frac{\operatorname{tr}(\Sigma)}{d}I$ to limit sensitivity to small eigenvalues. The metric applies to image features and class centers throughout deployment. Support and evaluation pool a canonical view and its horizontal flip in the two-view profiles.
 
-The runner fits $W_v$ by classifying labeled Base training embeddings in the shared metric. The default fit uses 10 epochs at learning rate 0.001. When an expert is trained in a later Session, its classification loss uses the same visual metric and graph-transformed prototype bank as deployment.
+The runner fits $W_v$ by classifying labeled Base training embeddings in the shared metric. The default fit uses 10 epochs at learning rate 0.001. When an expert is trained in a later Session, its classification loss uses the v5 whitening matrix and the graph-transformed prototype bank. The final angular rescaling below applies only when scoring the frozen model.
 
 After all decisions and updates in an incremental Session, the runner freezes the final encoder and extracts the complete Support set again. Every new class gets a raw visual center, including in Sessions where all blocks reuse experts. With two-view pooling, a canonical image and its horizontal flip still count as one source.
 
@@ -36,11 +36,11 @@ $$
 
 $D$ contains the row sums of $\widetilde A$. A signed cosine row with degree at or below 0.000001 uses its absolute edge weights for the degree. The graph is rebuilt from raw visual centers after each Session. Queries and graph-calibrated centers share the same normalized visual space. The graph output $U$ supplies the centers for the global visual classifier.
 
-The correction has norm at most 0.1 in the original space. The runner also rescales each correction to at most 5% of its prototype's whitened norm, bounding the rotation in the scoring space by 2.87 degrees. Historical rows of $P$ stay fixed at creation. Rows of $U$ can change as new classes join the graph. The graph and Base semantic classification use CLIP class-name prompts. Description embeddings can group classes for the Base routing loss. Inference uses only visual scores.
+The correction has norm at most 0.1 in the original space. The runner also rescales each correction to at most 5% of its prototype's whitened norm, bounding the rotation in the whitened space by 2.87 degrees before the final metric rescaling. Historical rows of $P$ stay fixed at creation. Rows of $U$ can change as new classes join the graph. The graph and Base semantic classification use CLIP class-name prompts. Description embeddings can group classes for the Base routing loss. Inference uses only visual scores.
 
 ### Accounting for the number of Support images
 
-The v5 profiles enable `TRAINER.BiMC.PCDMOE.SHOT_AWARE_PROTOTYPES`. All classes still share one visual cosine classifier. A mean of five independent images typically has more sampling variance than a full Base mean. This can rotate its normalized direction away from the shared component. The graph output receives a bounded correction in the shared metric to compensate for that effect.
+The v5 and v6 profiles enable `TRAINER.BiMC.PCDMOE.SHOT_AWARE_PROTOTYPES`. All classes still share one visual cosine classifier. A mean of five independent images typically has more sampling variance than a full Base mean. This can rotate its normalized direction away from the shared component. The graph output receives a bounded correction in the shared metric to compensate for that effect.
 
 Let $m$ be the mean of the whitened unit Base centers, $S$ their mean squared distance to $m$, and $r$ the mean reciprocal Base Support count. Estimate the within-class trace $W$ by pooling squared residuals around each class's mean of whitened unit Base anchors, divided by the residual degrees of freedom. These anchors already exist in v3. Under independent sampling, the expected squared norm of a mean of $n$ unit vectors is $1-W(1-1/n)$. Use $B=S[1-W(1-r)]$ as a scale estimate for between-class dispersion. For an incremental class with $n$ unique sources and whitened unit graph center $u$, compute
 
@@ -49,7 +49,20 @@ a=\sqrt{1+W\max(1/n-r,0)/B}-1,\qquad
 u'=\operatorname{normalize}\left(u+\frac{a m}{\max(1,10a\lVert m\rVert)}\right).
 $$
 
-This approximates matching the root mean square spread of the class means. The extra displacement before normalization is at most 0.1 in scoring space. It is separate from the graph's own 0.05 bound. Degenerate dispersion, zero residual degrees of freedom and full-data counts give the original direction. Base rows receive no extra shift. Final Base accuracy can still change through competition with incremental classes. Flipped views do not increase the count. Raw birth centers, graph weights and the shared metric remain fixed. The same rule applies to the current training bank, historical anchor checks and the final classifier. No evaluation images or labels enter the correction.
+This approximates matching the root mean square spread of the class means. The extra displacement before normalization is at most 0.1 in whitened space. It is separate from the graph's own 0.05 bound. Degenerate dispersion, zero residual degrees of freedom and full-data counts give the original direction. Base rows receive no extra shift. Final Base accuracy can still change through competition with incremental classes. Flipped views do not increase the count. Raw birth centers, graph weights and the shared metric remain fixed. The same rule applies to the current training bank, historical anchor checks and the final classifier. No evaluation images or labels enter the correction.
+
+### Shared visual cosine in v6
+
+With `TRAINER.BiMC.PCDMOE.BASE_DIRECTION_METRIC` enabled, use the same $m$ defined above, computed from raw Base centers before graph propagation. For every whitened unit query and every whitened unit prototype after the sampling correction, compute
+
+$$
+f(z) = \operatorname{normalize}(z-(z^\top m)m),\qquad
+\hat y = \arg\max_c f(z_x)^\top f(u'_c).
+$$
+
+A large shared component can dominate the cosine even for different classes. Along its axis the multiplier is $1-\lVert m\rVert^2$, the mean squared dispersion of the Base unit directions. Orthogonal components keep their scale. The magnitude of the mean matters, so leave $m$ unnormalized. For a single class or negligible dispersion the implementation keeps the original cosine. The graph and sampling bounds apply before this coordinate change. The final angles can differ.
+
+The deployment metric depends only on the frozen Base training centers. It stays fixed across Sessions and uses no query statistics or task labels. The expert training loss, graph fit, admission tests and birth centers keep the v5 coordinates. This makes it possible to reproduce the v6 predictions from individual v5 checkpoints.
 
 ## Run PC-MoE
 
@@ -63,11 +76,18 @@ python main.py --data_cfg configs/datasets/miniimagenet.yaml --train_cfg configs
 
 Use `--resume` with a checkpoint from the same relation-transfer profile. Archived CUB200 BiMC experiments use `configs/trainers/pcdmoe_cub200_bimc.yaml` and their own checkpoint policy.
 
-A matching v3 **Session 0** checkpoint resumes directly at Session 1. The CUB profile writes to `checkpoints/pcmoe_cub200_relation_v5`. Use a fresh destination directory to preserve the v3 checkpoints. Only matching v5 incremental checkpoints can continue a v5 run. Legacy v1 and v2 Base checkpoints still require the original classifier refit. The v4 policy is incompatible.
+To evaluate an existing v5 run without updating any models, provide its original Base checkpoint (v3 or v5) and the directory containing each incremental checkpoint. Use the same dataset and class order. This example uses the v3 Base from which the v5 run started.
 
 ```sh
-python main.py --data_cfg configs/datasets/cub200.yaml --train_cfg configs/trainers/pcdmoe_cub200_5shot.yaml --resume checkpoints/pcmoe_cub200_relation_v3/session_00.pth
+python main.py --data_cfg configs/datasets/cub200.yaml \
+  --train_cfg configs/trainers/pcdmoe_cub200_5shot.yaml \
+  --resume checkpoints/pcmoe_cub200_relation_v3/session_00.pth \
+  --replay_v5 checkpoints/pcmoe_cub200_relation_v5
 ```
+
+Replay restores the frozen encoder at each Session. It verifies the Support manifest, saved accuracy history and previous raw centers. Each pair of scores uses one pass over the same test views. Compare `saved` and `reproduced` in `[Frozen-v5]` to check the input run. Both curves and their endpoint PD and AA are recomputed from scratch. The command writes only a log to the configured output directory. Use `--end_session` for a shorter prefix.
+
+For regular training, omit `--replay_v5`. All three profiles keep v5 as the primary classifier by default and report v6 on the same embeddings. A fresh run prints both full curves under `[Paired]`. When resuming a run without paired scores from earlier Sessions, use replay for complete curves. To deploy v6 during a regular run, append `TRAINER.BiMC.PCDMOE.BASE_DIRECTION_METRIC True TRAINER.BiMC.CHECKPOINT.DIR checkpoints/my_v6` before starting. Replay enables v6 automatically. In v6 mode, a matching v3 or v5 Base checkpoint is re-evaluated before Session 1. Only matching v6 incremental checkpoints can continue a v6 run. The CUB profile writes to `checkpoints/pcmoe_cub200_relation_paired`. Keep the input run in a separate directory. Legacy v1 and v2 Base checkpoints still require the original classifier refit. The v4 policy is incompatible.
 
 For a classifier-only comparison, `--score_v3` evaluates a single existing v3 incremental checkpoint. Both variants use the same frozen encoder and identical evaluation images. This writes a log only and cannot measure changes to expert adaptation during a full v5 run.
 
@@ -79,4 +99,4 @@ MiniImageNet maps standard WordNet IDs to the fixed class names. Other labels fo
 
 The `[Timing]` log breaks down each Session, including evaluation and checkpoint writing. The two Base streams share B0–B7. Incremental adaptation caches just the deterministic Support prefix for repeated prototype construction. It reruns B8–B11 with current experts at each step and re-encodes the full Support after freezing. Reuse decisions share a single RD scan until a block changes.
 
-With checkpointing enabled, each invocation writes a timestamped `train_*.log` in the checkpoint directory. `[Relation-Eval]` reports original-space cosine accuracy, shared-metric accuracy and graph accuracy on identical image features. `graph_acc` and `graph_task_acc` report the graph before the sampling correction. `final_acc` and `final_task_acc` report the deployed classifier. `shot_delta_pp` gives their difference in percentage points. During v5 training the graph diagnostic uses the current v5 encoder, so only the frozen comparison can isolate the classifier on an archived v3 encoder. Test labels serve exclusively for reporting. The CUB200 5-shot profile compares Current with the supplied Session baselines, final AA with 80.12909% and final PD with 11.54 points. `[Task-Delta]` reports each task's difference from its reference in percentage points.
+With checkpointing enabled, each invocation writes a timestamped `train_*.log` in the checkpoint directory. `[Relation-Eval]` reports original-space cosine accuracy, shared-metric accuracy and graph accuracy on identical image features. `graph_acc` and `graph_task_acc` report the graph before the sampling correction. `final_acc` and `final_task_acc` report the deployed classifier. `shot_delta_pp` measures the difference between the v5 readout and the graph alone. `v5_acc`, `v6_acc` and the corresponding task accuracies report both classifiers. `deployed` identifies the configured prediction rule. `direction_delta_pp` measures the change from v5 to v6. `gained`, `lost` and `net_correct_by_task` count changes in correctly classified images. During v5 training the graph diagnostic uses the current v5 encoder, so only the frozen comparison can isolate the classifier on an archived v3 encoder. Test labels serve exclusively for reporting. The CUB200 5-shot profile compares Current with the supplied Session baselines, final AA with 80.12909% and final PD with 11.54 points. `[Task-Delta]` reports each task's difference from its reference in percentage points.

@@ -142,6 +142,7 @@ def extend_cfg(cfg):
     cfg.TRAINER.BiMC.PCDMOE.BASE_VISUAL_GEOMETRY_WEIGHT = 0.0
     cfg.TRAINER.BiMC.PCDMOE.SEMANTIC_RELATION_TRANSFER = False
     cfg.TRAINER.BiMC.PCDMOE.SHOT_AWARE_PROTOTYPES = False
+    cfg.TRAINER.BiMC.PCDMOE.BASE_DIRECTION_METRIC = False
     cfg.TRAINER.BiMC.PCDMOE.BASE_SEMANTIC_CE_WEIGHT = 0.5
     cfg.TRAINER.BiMC.PCDMOE.RELATION_EPOCHS = 10
     cfg.TRAINER.BiMC.PCDMOE.RELATION_LR = 1e-3
@@ -210,6 +211,8 @@ def main():
     parser.add_argument('--data_cfg', type=str, required=True, help="Path to the data configuration file")
     parser.add_argument('--train_cfg', type=str, required=True, help="Path to the training configuration file")
     parser.add_argument('--resume', type=str, default='', help='Session checkpoint to resume from')
+    parser.add_argument('--replay_v5', metavar='DIR',
+                        help='Re-evaluate frozen v5 sessions from DIR, starting with --resume session_00.pth')
     parser.add_argument('--score_v3', action='store_true',
                         help='Compare visual centers on a frozen v3 --resume checkpoint without training')
     parser.add_argument('--support_manifest', type=str, default='', help='Optional fixed support manifest JSON')
@@ -218,7 +221,11 @@ def main():
     args = parser.parse_args()
     if args.score_v3 and (not args.resume or args.end_session >= 0):
         parser.error("--score_v3 requires --resume and evaluates only its saved session")
+    if args.replay_v5 and (not args.resume or args.score_v3):
+        parser.error("--replay_v5 requires --resume session_00.pth and excludes --score_v3")
     overrides = list(args.opts)
+    if args.replay_v5:
+        overrides += ["TRAINER.BiMC.PCDMOE.BASE_DIRECTION_METRIC", "True"]
     if args.resume:
         overrides += ['TRAINER.BiMC.CHECKPOINT.RESUME', args.resume]
     if args.support_manifest:
@@ -227,7 +234,7 @@ def main():
         overrides += ['TRAINER.BiMC.END_SESSION', str(args.end_session)]
     cfg = setup_cfg(args.data_cfg, args.train_cfg, overrides)
     if not cfg.TRAINER.BiMC.CHECKPOINT.ENABLE:
-        run_training(cfg, score_v3=args.score_v3)
+        run_training(cfg, score_v3=args.score_v3, replay_v5=args.replay_v5)
         return
     directory = Path(cfg.TRAINER.BiMC.CHECKPOINT.DIR)
     directory.mkdir(parents=True, exist_ok=True)
@@ -238,17 +245,30 @@ def main():
         print(f"=> DATASET.ROOT: {Path(cfg.DATASET.ROOT).resolve()}")
         print_args(cfg)
         try:
-            run_training(cfg, score_v3=args.score_v3)
+            run_training(cfg, score_v3=args.score_v3, replay_v5=args.replay_v5)
         except Exception:
             traceback.print_exc(file=log)
             raise
 
 
-def run_training(cfg, *, score_v3=False):
+def run_training(cfg, *, score_v3=False, replay_v5=None):
     set_seed(cfg.SEED)
     set_gpu(cfg.DEVICE.GPU_ID)
     
     from engine.engine import Runner
+    if replay_v5:
+        option = cfg.TRAINER.BiMC.PCDMOE
+        if not (option.SEMANTIC_RELATION_TRANSFER and option.SHOT_AWARE_PROTOTYPES
+                and option.BASE_DIRECTION_METRIC and cfg.TRAINER.BiMC.CHECKPOINT.RESUME):
+            raise ValueError("--replay_v5 requires a v6 configuration and a Base checkpoint.")
+        original = cfg.clone()
+        original.defrost()
+        original.TRAINER.BiMC.PCDMOE.BASE_DIRECTION_METRIC = False
+        original.TRAINER.BiMC.CHECKPOINT.ENABLE = False
+        original.DATASET.SUPPORT_MANIFEST_AUTO_SAVE = False
+        original.freeze()
+        print(f"=> Read-only v5 replay from {Path(replay_v5).resolve()}")
+        return Runner(original).replay_v5(Path(replay_v5), cfg)
     if score_v3:
         if not (cfg.TRAINER.BiMC.PCDMOE.SEMANTIC_RELATION_TRANSFER
                 and cfg.TRAINER.BiMC.PCDMOE.SHOT_AWARE_PROTOTYPES):
@@ -258,6 +278,7 @@ def run_training(cfg, *, score_v3=False):
         original = cfg.clone()
         original.defrost()
         original.TRAINER.BiMC.PCDMOE.SHOT_AWARE_PROTOTYPES = False
+        original.TRAINER.BiMC.PCDMOE.BASE_DIRECTION_METRIC = False
         original.DATASET.SUPPORT_MANIFEST_AUTO_SAVE = False
         original.freeze()
         engine = Runner(original)
@@ -265,7 +286,10 @@ def run_training(cfg, *, score_v3=False):
         if session < 1:
             raise ValueError("--score_v3 requires an incremental v3 checkpoint.")
         engine.model.eval()
-        engine.cfg = cfg
+        engine.cfg = cfg.clone()
+        engine.cfg.defrost()
+        engine.cfg.TRAINER.BiMC.PCDMOE.BASE_DIRECTION_METRIC = False
+        engine.cfg.freeze()
         bank = engine._semantic_relation_classifier(engine._resume_state_dict_list)
         result = engine.inference_task_bilevel(session, bank)
         print(f"=> [Frozen-v3][S{session}] saved={engine.acc_list[-1]:.2f} "

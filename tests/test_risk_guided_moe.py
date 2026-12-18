@@ -4,6 +4,9 @@ import tempfile
 import random
 import copy
 from types import SimpleNamespace
+from pathlib import Path
+from unittest.mock import patch
+from utils.evaluator import AccuracyEvaluator
 import numpy as np
 import torch
 import torch.nn as nn
@@ -888,6 +891,45 @@ class UnifiedDynamicMoETests(unittest.TestCase):
                 cfg.freeze()
                 with self.assertRaisesRegex(ValueError, "session_00"):
                     migrated._load_resume_checkpoint_if_requested()
+
+                # Re-evaluate the exact v3 Base and a v5 incremental snapshot
+                # with real checkpoint validation and the normal inference path.
+                cfg.defrost()
+                cfg.TRAINER.BiMC.CHECKPOINT.RESUME = str(checkpoint)
+                cfg.TRAINER.BiMC.CHECKPOINT.ENABLE = False
+                cfg.freeze()
+                v5 = copy.deepcopy(resumed_payload)
+                v5["expansion_policy"]["semantic_relation_transfer"]["version"] = 5
+                replay_dir = Path(directory) / "frozen"
+                replay_dir.mkdir()
+                torch.save(v5, replay_dir / "session_01.pth")
+                scoring = cfg.clone()
+                scoring.defrost()
+                scoring.TRAINER.BiMC.PCDMOE.BASE_DIRECTION_METRIC = True
+                scoring.freeze()
+                migrated.cfg = cfg
+                migrated._load_resume_checkpoint_if_requested()
+                migrated.evaluator = AccuracyEvaluator(migrated.data_manager.class_index_in_task)
+                rows = torch.cat([state["image_proto"] for state in v5["task_states"]])
+                migrated.data_manager.get_dataloader = lambda t, **kw: [
+                    {"image": rows[:t+1], "label": torch.arange(t+1)}]
+                migrated.model.extract_img_feature = lambda x: x
+                with patch.object(migrated, "save_checkpoint") as save:
+                    scores = migrated.replay_v5(replay_dir, scoring)
+                    save.assert_not_called()
+                self.assertEqual(scores, [100., 100.])
+                self.assertEqual(migrated.task_acc_list, [[100.], [100., 100.]])
+                migrated.cfg = scoring
+                migrated._load_resume_checkpoint_if_requested()
+                self.assertTrue(migrated._rescore_base)
+                scoring.defrost()
+                scoring.TRAINER.BiMC.END_SESSION = 0
+                scoring.freeze()
+                before = torch.get_rng_state()
+                migrated.run()
+                self.assertEqual(migrated.acc_list, [100.])
+                self.assertTrue(torch.equal(before, torch.get_rng_state()))
+                self.assertEqual(migrated.session_diagnostics[0]["classifier"]["performance_drop"], 0.)
 
                 # Version 1 weights only have meaning under the old transform.
                 # Refit Base and discard the previous accuracy history.

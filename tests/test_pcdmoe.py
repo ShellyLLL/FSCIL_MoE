@@ -350,6 +350,10 @@ class RDCalibrationTests(unittest.TestCase):
                 self.assertEqual(policy["expert_initialization"], "base_fomaml_layer_template")
                 self.assertEqual(policy["rd_validation"], "source_exclusive_base_support_class_medians")
                 self.assertEqual(policy["semantic_relation_transfer"]["version"], 5)
+                runner.cfg.defrost()
+                runner.cfg.TRAINER.BiMC.PCDMOE.BASE_DIRECTION_METRIC = True
+                runner.cfg.freeze()
+                self.assertEqual(runner._expansion_policy()["semantic_relation_transfer"]["version"], 6)
                 report = runner._base_pcdmoe_thresholds(None, None, None)
                 self.assertEqual(report["thresholds"], {8: 1.75})
                 self.assertEqual(report["fold_calibration"], "disabled")

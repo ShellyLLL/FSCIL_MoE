@@ -23,7 +23,7 @@ from models.pcdmoe import (build_base_bank, capture_birth_targets, class_medians
                           validate_birth_targets, load_class_heldout_recipe, base_transfer_objective,
                           reset_validation_descriptors, global_anchor_objective, base_visual_geometry_loss,
                           balance_visual_prototypes, fit_visual_relation_weight, semantic_relation_graph,
-                          transfer_visual_prototypes)
+                          transfer_visual_prototypes, base_visual_direction, deployment_unit)
 from utils.evaluator import AccuracyEvaluator
 
 
@@ -69,6 +69,7 @@ class Runner:
         self.base_reference_class_ids = None
         self.base_reference_accuracy_baseline = None
         self.evaluator = AccuracyEvaluator(self.data_manager.class_index_in_task)
+        self._rescore_base = False
         self._resume_completed_session = -1
         self._resume_state_dict_list = []
         self._base_for_refit = None
@@ -289,6 +290,8 @@ class Runner:
                 or settings.CLASS_HELDOUT_RECIPE or settings.BASE_FINAL_REFIT_FULL_SUPPORT
                 or settings.BASE_SPECIALIZATION_EPOCHS or settings.PURE_VISUAL_BANK):
             raise ValueError("PC-MoE relation transfer requires the Base mean bank and excludes legacy prototype calibration.")
+        if _cfg_value(settings, "BASE_DIRECTION_METRIC", False) and not settings.SHOT_AWARE_PROTOTYPES:
+            raise ValueError("The Base direction metric requires shot-aware visual prototypes.")
         if _cfg_value(settings, "RD_CALIBRATION_FOLDS", 0):
             raise ValueError("PC-MoE uses fixed Base RD thresholds. Set RD_CALIBRATION_FOLDS to 0.")
         if (settings.RELATION_EPOCHS < 1 or any(not math.isfinite(value) or value <= 0 for value in (
@@ -405,7 +408,7 @@ class Runner:
                 raise ValueError("Invalid PC-DMoE training or calibration settings.")
             policy["version"] = 29
             policy["pcdmoe"] = dict(option)
-            for key in ("SEMANTIC_RELATION_TRANSFER", "SHOT_AWARE_PROTOTYPES",
+            for key in ("SEMANTIC_RELATION_TRANSFER", "SHOT_AWARE_PROTOTYPES", "BASE_DIRECTION_METRIC",
                         "BASE_SEMANTIC_CE_WEIGHT", "RELATION_EPOCHS", "RELATION_LR"):
                 policy["pcdmoe"].pop(key, None)
             if not float(_cfg_value(option, "BASE_VISUAL_GEOMETRY_WEIGHT", 0.0)):
@@ -443,7 +446,8 @@ class Runner:
                 policy["threshold_calibration"] = "base_class_novelty_quantile"
                 policy["session_statistic"] = "max_class_min_historical_rd_median_z"
             policy["semantic_relation_transfer"] = {
-                "version": 5 if _cfg_value(option, "SHOT_AWARE_PROTOTYPES", False) else 3,
+                "version": (6 if _cfg_value(option, "BASE_DIRECTION_METRIC", False)
+                            else 5 if _cfg_value(option, "SHOT_AWARE_PROTOTYPES", False) else 3),
                 "base_semantic_ce_weight": option.BASE_SEMANTIC_CE_WEIGHT,
                 "base_visual_geometry_weight": option.BASE_VISUAL_GEOMETRY_WEIGHT,
                 "epochs": option.RELATION_EPOCHS,
@@ -823,16 +827,16 @@ class Runner:
         # be refitted before any expansion or cross-session evaluation.
         refit_base = False
         saved_relation = checkpoint_policy.get("semantic_relation_transfer") if isinstance(checkpoint_policy, dict) else None
-        if (isinstance(saved_relation, dict) and saved_relation.get("version") == 3
-                and configured_policy.get("semantic_relation_transfer", {}).get("version") == 5):
-            # No correction is applied to Base rows. Reuse v3 S0 bit for bit,
-            # including its metric, graph, frozen encoder and accuracy history.
+        source_version = saved_relation.get("version") if isinstance(saved_relation, dict) else None
+        target_version = configured_policy.get("semantic_relation_transfer", {}).get("version")
+        if (source_version, target_version) in ((3, 5), (3, 6), (5, 6)):
+            # Only Session 0 has a complete, reproducible history in one file.
             if completed_session != 0:
-                raise ValueError("Use v3 session_00.pth to replay shot-aware incremental classification.")
+                raise ValueError("Resume with session_00.pth or use --replay_v5 for a frozen v5 run.")
             if self._checkpoint_enabled() and path.resolve().parent == self._checkpoint_dir().resolve():
-                raise ValueError("Set a separate TRAINER.BiMC.CHECKPOINT.DIR to preserve the v3 run.")
+                raise ValueError("Set a separate TRAINER.BiMC.CHECKPOINT.DIR to preserve the previous run.")
             checkpoint_policy = copy.deepcopy(checkpoint_policy)
-            checkpoint_policy["semantic_relation_transfer"]["version"] = 5
+            checkpoint_policy["semantic_relation_transfer"]["version"] = target_version
         if (self._uses_semantic_relation_transfer() and isinstance(saved_relation, dict)
                 and saved_relation.get("version") in (1, 2)):
             if completed_session != 0:
@@ -1439,6 +1443,7 @@ class Runner:
         self.acc_list = list(acc_list)
         self.task_acc_list = [list(values) for values in task_acc_list]
         self.session_diagnostics = diagnostics
+        self._rescore_base = source_version in (3, 5) and target_version == 6
         self._resume_completed_session = completed_session
         self._restore_rng_state(payload.get("rng_state"))
         print(f"=> Resumed session {self._resume_completed_session} from {path}")
@@ -2849,16 +2854,31 @@ class Runner:
                 or (projected.norm(dim=1) < 0.99).any()):
             raise FloatingPointError("Invalid visual center after relation transfer.")
         pairs = ~torch.eye(len(ids), dtype=torch.bool, device=ids.device)
+        whitened_raw = metric_unit(raw, metric)
+        whitened_graph = metric_unit(graph_bank, metric)
+        whitened_bank = metric_unit(bank, metric)
         geometry = {
             "raw_pair_cos": float((raw @ raw.T)[pairs].mean()) if len(ids) > 1 else None,
             "graph_pair_cos": float((projected @ projected.T)[pairs].mean()) if len(ids) > 1 else None,
             "min_raw_graph_cos": float((raw * projected).sum(1).min()),
-            "min_metric_graph_cos": float((metric_unit(raw, metric) * metric_unit(graph_bank, metric)).sum(1).min()),
-            "min_graph_final_cos": float((metric_unit(graph_bank, metric) * metric_unit(bank, metric)).sum(1).min()),
+            "min_metric_graph_cos": float((whitened_raw * whitened_graph).sum(1).min()),
+            "min_graph_final_cos": float((whitened_graph * whitened_bank).sum(1).min()),
         }
+        direction = None
+        if _cfg_value(self._pcdmoe(), "SHOT_AWARE_PROTOTYPES", False):
+            # Deployment only. Keep graph fitting, adaptation and admission
+            # in v5 coordinates, including their temperature and trust bounds.
+            direction = base_visual_direction(states[0]["image_proto"].to(visual.device), metric)
+            geometry["base_common_energy"] = float(direction.square().sum())
+            deployed_graph = deployment_unit(whitened_graph, direction)
+            geometry["min_deployed_graph_cos"] = float(
+                (deployment_unit(whitened_raw, direction) * deployed_graph).sum(1).min())
+            geometry["min_deployed_shot_cos"] = float(
+                (deployed_graph * deployment_unit(whitened_bank, direction)).sum(1).min())
         print(f"=> [Semantic-Relation] classes={ids.numel()} {json.dumps(geometry)}", flush=True)
         return {"class_ids": ids, "image_proto": bank, "prototype_calibration": "semantic_relation_transfer",
-                "base_metric": metric, "diagnostic_raw_centers": raw,
+                "base_metric": metric, "diagnostic_raw_centers": raw, "base_direction": direction,
+                "deploy_v6": _cfg_value(self._pcdmoe(), "BASE_DIRECTION_METRIC", False),
                 "diagnostic_graph_centers": graph_bank if bank is not graph_bank else None,
                 "prototype_views": int(_cfg_value(self._pcdmoe(), "PROTOTYPE_VIEWS", 1)),
                 "relation_geometry": geometry}
@@ -4388,10 +4408,95 @@ class Runner:
             "min_final_aa": min_aa if final_session and min_aa > 0 else None,
         }
 
-    def run(self):
+    def _record_accuracy(self, task_id, acc):
+        initial_accuracy = float(self.acc_list[0]) if self.acc_list else float(acc["mean_acc"])
+        acc["performance_drop"] = initial_accuracy - float(acc["mean_acc"])
+        self.acc_list.append(round(float(acc["mean_acc"]), 3))
+        acc["task_acc"] = [float(value) for value in acc["task_acc"]]
+        acc["average_accuracy"] = float(np.mean(self.acc_list))
+        acceptance = self._report_performance_acceptance(task_id, acc)
+        if acceptance is not None:
+            acc["performance_acceptance"] = acceptance
+        print(f"=> Session [{task_id}], AA={acc['average_accuracy']:.3f}, "
+              f"Current={acc['mean_acc']:.3f}, Base={acc['base_avg_acc']:.2f}, "
+              f"Novel={acc['inc_avg_acc']:.2f}, H={acc['harmonic_acc']:.2f}, "
+              f"PD={acc['performance_drop']:.3f}")
+        print(f"=> [Task-wise][Session {task_id}] {acc['task_acc']}")
+        self.task_acc_list.append(acc["task_acc"])
+
+    def _end_task(self):
         configured_end = int(_cfg_value(self.cfg.TRAINER.BiMC, "END_SESSION", -1))
-        end_task = self.data_manager.num_tasks - 1 if configured_end < 0 else min(
+        return self.data_manager.num_tasks - 1 if configured_end < 0 else min(
             configured_end, self.data_manager.num_tasks - 1)
+
+    def _score_restored_session(self):
+        self.model.eval()
+        bank = self._semantic_relation_classifier(self._resume_state_dict_list)
+        return self.inference_task_bilevel(self._resume_completed_session, bank)
+
+    def replay_v5(self, directory, scoring_cfg):
+        """Strictly restore each original encoder. Never train, save or reuse old scores for AA."""
+        if self._resume_completed_session != 0 or self._checkpoint_enabled():
+            raise ValueError("Read-only replay must start from a v3 or v5 session_00.pth.")
+        sources = [directory / f"session_{i:02d}.pth" for i in range(1, self._end_task() + 1)]
+        for path in sources:
+            if not path.is_file():
+                raise FileNotFoundError(f"Missing v5 Session checkpoint: {path}")
+
+        original = self.cfg
+        manifest = self._support_manifest_hash()
+        saved, reference, scores, tasks = [], [], [], []
+        centers = []
+        for session, path in enumerate([None] + sources):
+            if path is not None:
+                self.cfg = original.clone()
+                self.cfg.defrost()
+                self.cfg.TRAINER.BiMC.CHECKPOINT.RESUME = str(path)
+                self.cfg.freeze()
+                self._load_resume_checkpoint_if_requested()
+            if (self._resume_completed_session != session or self._support_manifest_hash() != manifest
+                    or self.acc_list[:-1] != saved or any(
+                        not torch.equal(previous, state["image_proto"])
+                        for previous, state in zip(centers, self._resume_state_dict_list))):
+                raise ValueError(f"Inconsistent session, Support or checkpoint history at {path}.")
+            centers.append(self._resume_state_dict_list[-1]["image_proto"])
+            saved.append(self.acc_list[-1])
+            self.cfg = scoring_cfg
+            try:
+                acc = self._score_restored_session()
+            finally:
+                self.cfg = original
+            reference.append(acc["relation_diagnostics"]["v5_acc"])
+            print(f"=> [Frozen-v5][S{session}] support_manifest={manifest} "
+                  f"saved={saved[-1]:.2f} reproduced={reference[-1]:.2f} final={acc['mean_acc']:.2f}")
+            self.acc_list, self.task_acc_list = scores, tasks
+            self._record_accuracy(session, acc)
+        if saved != reference:
+            print(f"=> [Replay] Recomputed v5 differs from the saved scores {saved}. "
+                  "Check the input dataset, preprocessing and precision.")
+        for label, curve in (("v5", reference), ("v6", scores)):
+            print(f"=> [Replay][{label}] accuracy={curve} AA={np.mean(curve):.3f} "
+                  f"PD={curve[0]-curve[-1]:.3f}")
+        return scores
+
+    def run(self):
+        if getattr(self, "_rescore_base", False):
+            # Evaluation can consume loader seeds. Keep v5's exact training stream.
+            rng = self._rng_state()
+            modes = [(m, m.training) for m in self.model.modules()]
+            try:
+                acc = self._score_restored_session()
+            finally:
+                self._restore_rng_state(rng)
+                for module, mode in modes:
+                    module.training = mode
+            self.acc_list, self.task_acc_list = [], []
+            self._record_accuracy(0, acc)
+            if self.session_diagnostics:
+                self.session_diagnostics[0]["classifier"] = self._cpu_copy(acc)
+            self._rescore_base = False
+            self.save_checkpoint(0, self._resume_state_dict_list)
+        end_task = self._end_task()
         print(f"Start unified FSCIL training/evaluation on sessions [0, {end_task}]")
         state_dict_list = list(self._resume_state_dict_list)
         start_task = self._resume_completed_session + 1
@@ -4570,20 +4675,7 @@ class Runner:
                 finish_stage("classifier_and_diagnostics")
                 acc = self.inference_task_bilevel(task_id, merged)
                 finish_stage("evaluation")
-                initial_accuracy = float(self.acc_list[0]) if self.acc_list else float(acc["mean_acc"])
-                acc["performance_drop"] = initial_accuracy - float(acc["mean_acc"])
-                self.acc_list.append(round(float(acc["mean_acc"]), 3))
-                acc["task_acc"] = [float(value) for value in acc["task_acc"]]
-                acc["average_accuracy"] = float(np.mean(self.acc_list))
-                acceptance = self._report_performance_acceptance(task_id, acc)
-                if acceptance is not None:
-                    acc["performance_acceptance"] = acceptance
-                print(f"=> Session [{task_id}], AA={acc['average_accuracy']:.3f}, "
-                      f"Current={acc['mean_acc']:.3f}, Base={acc['base_avg_acc']:.2f}, "
-                      f"Novel={acc['inc_avg_acc']:.2f}, H={acc['harmonic_acc']:.2f}, "
-                      f"PD={acc['performance_drop']:.3f}")
-                print(f"=> [Task-wise][Session {task_id}] {acc['task_acc']}")
-                self.task_acc_list.append(acc["task_acc"])
+                self._record_accuracy(task_id, acc)
                 self.session_diagnostics.append({
                     "session": int(task_id),
                     "support_manifest_hash": self._support_manifest_hash(),
@@ -4605,6 +4697,13 @@ class Runner:
                 self._restore_session_transaction(session_snapshot, state_dict_list)
                 raise
 
+        diagnostics = [row.get("classifier", {}).get("relation_diagnostics", {})
+                       for row in self.session_diagnostics]
+        if len(diagnostics) == len(self.acc_list) and all("v6_acc" in row for row in diagnostics):
+            for label in ("v5", "v6"):
+                curve = [row[f"{label}_acc"] for row in diagnostics]
+                print(f"=> [Paired][{label}] accuracy={curve} AA={np.mean(curve):.3f} "
+                      f"PD={curve[0]-curve[-1]:.3f}")
         print(f"\nFinal session accuracy: {self.acc_list}")
         print("Session-wise class accuracy:")
         for index, values in enumerate(self.task_acc_list):
@@ -4614,7 +4713,12 @@ class Runner:
     def inference_task_bilevel(self, task_id, state_dict):
         """One current encoder, one feature space, one global calibrated prototype bank."""
         metric = state_dict.get("base_metric")
-        prototypes = metric_unit(state_dict["image_proto"].to(self.device), metric)
+        v5_prototypes = metric_unit(state_dict["image_proto"].to(self.device), metric)
+        direction = state_dict.get("base_direction")
+        if direction is not None:
+            direction = direction.to(v5_prototypes)
+        prototypes = deployment_unit(v5_prototypes, direction)
+        v5_scores = []
         class_ids = torch.as_tensor(state_dict["class_ids"], device=self.device, dtype=torch.long)
         test_loader = self.data_manager.get_dataloader(task_id, source="test", mode="test")
         all_logits, all_targets = [], []
@@ -4637,14 +4741,20 @@ class Runner:
                     mirror = self.model_without_dp.extract_img_feature(images.flip(-1))
                     visual = F.normalize(visual.float(), dim=-1) + F.normalize(mirror.float(), dim=-1)
             features = metric_unit(visual, metric)
-            all_logits.append(100.0 * features @ prototypes.t())
+            all_logits.append(100.0 * deployment_unit(features, direction) @ prototypes.t())
+            if direction is not None:
+                v5_scores.append(100.0 * features @ v5_prototypes.t())
             if raw_centers is not None:
                 raw_scores.append(100.0 * metric_unit(visual, None) @ raw_centers.T)
                 metric_scores.append(100.0 * features @ raw_metric_centers.T)
                 if graph_centers is not None:
                     graph_scores.append(100.0 * features @ graph_centers.T)
             all_targets.append(labels)
-        logits = torch.cat(all_logits, dim=0)
+        v6_logits = torch.cat(all_logits, dim=0)
+        v5_logits = torch.cat(v5_scores) if v5_scores else v6_logits
+        # The configured classifier is fixed before looking at any test label.
+        use_v6 = state_dict.get("deploy_v6", direction is not None)
+        logits = v6_logits if use_v6 else v5_logits
         targets = torch.cat(all_targets, dim=0)
         result = self.evaluator.calc_accuracy(logits, targets, task_id, class_ids=class_ids)
         if raw_centers is not None:
@@ -4653,13 +4763,17 @@ class Runner:
             raw = self.evaluator.calc_accuracy(torch.cat(raw_scores), targets, task_id, class_ids=class_ids)
             whitened = self.evaluator.calc_accuracy(torch.cat(metric_scores), targets, task_id, class_ids=class_ids)
             graph = (self.evaluator.calc_accuracy(torch.cat(graph_scores), targets, task_id, class_ids=class_ids)
-                     if graph_scores else result)
+                     if graph_scores else None)
+            v5 = (self.evaluator.calc_accuracy(v5_logits, targets, task_id, class_ids=class_ids)
+                  if v5_scores and use_v6 else result)
+            if graph is None:  # No shot correction in Session 0.
+                graph = v5
             comparison = {
                 "raw_acc": float(raw["mean_acc"]), "graph_acc": float(graph["mean_acc"]),
                 "final_acc": float(result["mean_acc"]),
                 "graph_task_acc": [float(v) for v in graph["task_acc"]],
                 "final_task_acc": [float(v) for v in result["task_acc"]],
-                "shot_delta_pp": round(float(result["mean_acc"] - graph["mean_acc"]), 2),
+                "shot_delta_pp": round(float(v5["mean_acc"] - graph["mean_acc"]), 2),
                 "metric_acc": float(whitened["mean_acc"]),
                 "graph_delta_pp": round(float(graph["mean_acc"] - whitened["mean_acc"]), 2),
                 "delta_pp": round(float(result["mean_acc"] - raw["mean_acc"]), 2),
@@ -4667,6 +4781,25 @@ class Runner:
                 "metric_task_acc": [float(value) for value in whitened["task_acc"]],
                 **state_dict["relation_geometry"],
             }
+            if v5_scores:
+                v6 = (result if use_v6 else self.evaluator.calc_accuracy(
+                    v6_logits, targets, task_id, class_ids=class_ids))
+                change = (class_ids[v6_logits.argmax(1)].eq(targets).long()
+                          - class_ids[v5_logits.argmax(1)].eq(targets).long())
+                groups = self.data_manager.class_index_in_task[:task_id + 1]
+                masks = torch.stack([torch.isin(targets, torch.as_tensor(group, device=targets.device))
+                                     for group in groups])
+                gains = (masks & (change > 0)).sum(1)
+                losses = (masks & (change < 0)).sum(1)
+                comparison.update(
+                    v5_acc=float(v5["mean_acc"]), v5_task_acc=[float(v) for v in v5["task_acc"]],
+                    v6_acc=float(v6["mean_acc"]), v6_task_acc=[float(v) for v in v6["task_acc"]],
+                    deployed="v6" if use_v6 else "v5",
+                    direction_delta_pp=round(float(v6["mean_acc"] - v5["mean_acc"]), 2),
+                    gained=int((change > 0).sum()), lost=int((change < 0).sum()),
+                    gained_by_task=gains.tolist(), lost_by_task=losses.tolist(),
+                    net_correct_by_task=(gains - losses).tolist(),
+                )
             result["relation_diagnostics"] = comparison
             print(f"=> [Relation-Eval][S{task_id}] {json.dumps(comparison)}", flush=True)
         result["error_flow"] = self.evaluator.error_flow(

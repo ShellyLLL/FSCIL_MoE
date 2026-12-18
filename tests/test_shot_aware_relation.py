@@ -11,7 +11,8 @@ import torch.nn.functional as F
 from datasets.miniimagenet import MiniImagenet, WNID_TO_INDEX, CLASSES
 from engine.engine import Runner
 from main import run_training, setup_cfg
-from models.pcdmoe import balance_visual_prototypes, metric_unit, semantic_relation_graph
+from models.pcdmoe import (balance_visual_prototypes, base_visual_direction, deployment_unit,
+                          metric_unit, semantic_relation_graph)
 from utils.evaluator import AccuracyEvaluator
 
 
@@ -20,7 +21,8 @@ class ShotAwareTests(unittest.TestCase):
         self.runner = Runner.__new__(Runner)
         self.runner.device = 'cpu'
         self.runner.cfg = setup_cfg('configs/datasets/cub200.yaml',
-                                    'configs/trainers/pcdmoe_cub200_5shot.yaml')
+                                    'configs/trainers/pcdmoe_cub200_5shot.yaml',
+                                    ['TRAINER.BiMC.PCDMOE.BASE_DIRECTION_METRIC', 'True'])
         self.base = {
             'class_ids': torch.tensor([9, 2]),
             'image_proto': F.normalize(torch.tensor([[1., 1., 0.], [1., -1., 0.]]), dim=1),
@@ -63,6 +65,75 @@ class ShotAwareTests(unittest.TestCase):
         self.assertTrue(torch.equal(base['image_proto'], raw))
         repeated = runner._semantic_relation_classifier([base, inc])
         self.assertTrue(torch.equal(bank, repeated['image_proto']))
+
+    def test_deployment_uses_one_fixed_base_direction_and_preserves_v5_bank(self):
+        base, inc = self.base, self.inc
+        initial = self.runner._semantic_relation_classifier([base])
+        merged = self.runner._semantic_relation_classifier([base, inc])
+        direction = merged["base_direction"]
+        torch.testing.assert_close(direction, initial["base_direction"])
+        torch.testing.assert_close(direction, torch.tensor([2 / (5 ** .5), 0., 0.]))
+        matrix = torch.eye(3) - torch.outer(direction, direction)
+        for rows in [merged["image_proto"], torch.eye(3)]:
+            unit = metric_unit(rows, base["base_metric"])
+            torch.testing.assert_close(deployment_unit(unit, direction), F.normalize(unit @ matrix, dim=1))
+        self.runner.cfg.defrost()
+        self.runner.cfg.TRAINER.BiMC.PCDMOE.BASE_DIRECTION_METRIC = False
+        self.runner.cfg.freeze()
+        before = self.runner._semantic_relation_classifier([base, inc])
+        self.assertFalse(before["deploy_v6"])
+        self.assertTrue(merged["deploy_v6"])
+        torch.testing.assert_close(before["base_direction"], direction)
+        self.assertTrue(torch.equal(merged["image_proto"], before["image_proto"]))
+
+    def test_degenerate_or_symmetric_base_keeps_original_cosine(self):
+        for rows in (torch.ones(1, 3), torch.ones(4, 3), torch.cat([torch.eye(3), -torch.eye(3)])):
+            direction = base_visual_direction(rows, None)
+            torch.testing.assert_close(deployment_unit(torch.eye(3), direction), torch.eye(3))
+        with self.assertRaisesRegex(ValueError, "finite"):
+            base_visual_direction(torch.full((2, 3), torch.nan), None)
+
+    def test_paired_diagnostics_count_both_gains_and_losses(self):
+        r = self.runner
+        r.evaluator = AccuracyEvaluator([[9], [2]])
+        # The same query changes its prediction for both labels.
+        images = torch.tensor([[.9, .6], [.9, .6]])
+        r.data_manager = SimpleNamespace(class_index_in_task=[[9], [2]],
+            get_dataloader=lambda *a, **k: [{"image": images, "label": torch.tensor([9, 2])}])
+        calls = []
+        r.model_without_dp = SimpleNamespace(extract_img_feature=lambda x: calls.append(1) or x)
+        result = r.inference_task_bilevel(1, dict(class_ids=torch.tensor([9, 2]),
+            image_proto=torch.eye(2), diagnostic_raw_centers=torch.eye(2),
+            base_direction=torch.tensor([.9, 0.]), relation_geometry={}))
+        diag = result["relation_diagnostics"]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(diag["v5_task_acc"], [100., 0.])
+        self.assertEqual(diag["final_task_acc"], [0., 100.])
+        self.assertEqual(diag["gained_by_task"], [0, 1])
+        self.assertEqual(diag["lost_by_task"], [1, 0])
+        self.assertEqual(diag["net_correct_by_task"], [-1, 1])
+        self.assertEqual((diag["gained"], diag["lost"]), (1, 1))
+        self.assertEqual(diag["shot_delta_pp"], 0.)
+        self.assertEqual(diag["direction_delta_pp"], 0.)
+        shadow = r.inference_task_bilevel(1, dict(class_ids=torch.tensor([9, 2]),
+            image_proto=torch.eye(2), diagnostic_raw_centers=torch.eye(2), deploy_v6=False,
+            base_direction=torch.tensor([.9, 0.]), relation_geometry={}))
+        self.assertEqual(shadow["task_acc"], diag["v5_task_acc"])
+        self.assertEqual(shadow["relation_diagnostics"]["v6_task_acc"], diag["final_task_acc"])
+
+    def test_v5_replay_loads_with_original_policy_and_disables_writes(self):
+        cfg = self.runner.cfg.clone()
+        cfg.defrost()
+        cfg.TRAINER.BiMC.CHECKPOINT.RESUME = "session_00.pth"
+        cfg.freeze()
+        with patch("engine.engine.Runner") as ctor, patch("main.set_gpu"), patch("main.set_seed"):
+            run_training(cfg, replay_v5="v5")
+            source = ctor.call_args.args[0]
+            self.assertFalse(source.TRAINER.BiMC.CHECKPOINT.ENABLE)
+            self.assertFalse(source.TRAINER.BiMC.PCDMOE.BASE_DIRECTION_METRIC)
+            self.assertTrue(source.TRAINER.BiMC.PCDMOE.SHOT_AWARE_PROTOTYPES)
+            ctor.return_value.replay_v5.assert_called_once_with(Path("v5"), cfg)
+            ctor.return_value.run.assert_not_called()
 
     def test_fewer_sources_give_bounded_correction_and_no_drift_for_base(self):
         bank = self.inc['image_proto'][0].expand(5, -1).clone()
