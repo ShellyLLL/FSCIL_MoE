@@ -349,8 +349,10 @@ class RDCalibrationTests(unittest.TestCase):
                 self.assertEqual(policy["session_statistic"], "max_class_min_historical_rd_median_z")
                 self.assertEqual(policy["expert_initialization"], "base_fomaml_layer_template")
                 self.assertEqual(policy["rd_validation"], "source_exclusive_base_support_class_medians")
-                self.assertEqual(policy["semantic_relation_transfer"]["version"], 5)
+                self.assertEqual(policy["semantic_relation_transfer"]["version"], 7)
                 runner.cfg.defrost()
+                runner.cfg.TRAINER.BiMC.PCDMOE.VISUAL_READOUT = "legacy"
+                self.assertEqual(runner._expansion_policy()["semantic_relation_transfer"]["version"], 5)
                 runner.cfg.TRAINER.BiMC.PCDMOE.BASE_DIRECTION_METRIC = True
                 runner.cfg.freeze()
                 self.assertEqual(runner._expansion_policy()["semantic_relation_transfer"]["version"], 6)

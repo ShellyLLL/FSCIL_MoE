@@ -22,7 +22,8 @@ class ShotAwareTests(unittest.TestCase):
         self.runner.device = 'cpu'
         self.runner.cfg = setup_cfg('configs/datasets/cub200.yaml',
                                     'configs/trainers/pcdmoe_cub200_5shot.yaml',
-                                    ['TRAINER.BiMC.PCDMOE.BASE_DIRECTION_METRIC', 'True'])
+                                    ['TRAINER.BiMC.PCDMOE.BASE_DIRECTION_METRIC', 'True',
+                                     'TRAINER.BiMC.PCDMOE.VISUAL_READOUT', 'legacy'])
         self.base = {
             'class_ids': torch.tensor([9, 2]),
             'image_proto': F.normalize(torch.tensor([[1., 1., 0.], [1., -1., 0.]]), dim=1),

@@ -630,6 +630,36 @@ class BiMC(nn.Module):
     def extract_img_feature(self, images):
         return self.clip_model.encode_image(images.to(self.device))
 
+    @torch.no_grad()
+    def visual_readout(self, images, views, readout):
+        """One embedding per source. Reuse the unscaled views for paired v5 diagnostics."""
+        if views not in (1, 2) or readout not in ("multiscale", "hidden"):
+            raise ValueError("Invalid visual readout or view count.")
+        images = images.to(self.device)
+        crops = [images]
+        if readout == "multiscale":
+            # Keep the global context. Also render the central 5/7 at CLIP resolution.
+            height, width = images.shape[-2:]
+            dy, dx = height // 7, width // 7
+            center = images[..., dy:height-dy, dx:width-dx]
+            crops.append(F.interpolate(center, size=(height, width), mode="bicubic", align_corners=False))
+
+        pooled = reference = None
+        for index, crop in enumerate(crops):
+            for view in range(views):
+                x = crop.flip(-1) if view else crop
+                if readout == "hidden":
+                    out, hidden = self.clip_model.visual(x.to(self.clip_model.dtype), return_cls=True)
+                    hidden = F.normalize(hidden.float(), dim=-1)
+                else:
+                    out = self.extract_img_feature(x)
+                projected = F.normalize(out.float(), dim=-1)
+                if index == 0:
+                    reference = projected if reference is None else reference + projected
+                feature = hidden if readout == "hidden" else projected
+                pooled = feature if pooled is None else pooled + feature
+        return F.normalize(pooled, dim=-1), reference
+
     def parse_batch(self, batch):
         # NumPy-backed FSCIL datasets can yield int32 labels on Windows.  Keep
         # targets in PyTorch's required class-index dtype for CE and indexing.

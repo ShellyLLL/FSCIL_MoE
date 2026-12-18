@@ -143,6 +143,7 @@ def extend_cfg(cfg):
     cfg.TRAINER.BiMC.PCDMOE.SEMANTIC_RELATION_TRANSFER = False
     cfg.TRAINER.BiMC.PCDMOE.SHOT_AWARE_PROTOTYPES = False
     cfg.TRAINER.BiMC.PCDMOE.BASE_DIRECTION_METRIC = False
+    cfg.TRAINER.BiMC.PCDMOE.VISUAL_READOUT = "legacy"
     cfg.TRAINER.BiMC.PCDMOE.BASE_SEMANTIC_CE_WEIGHT = 0.5
     cfg.TRAINER.BiMC.PCDMOE.RELATION_EPOCHS = 10
     cfg.TRAINER.BiMC.PCDMOE.RELATION_LR = 1e-3
@@ -224,8 +225,6 @@ def main():
     if args.replay_v5 and (not args.resume or args.score_v3):
         parser.error("--replay_v5 requires --resume session_00.pth and excludes --score_v3")
     overrides = list(args.opts)
-    if args.replay_v5:
-        overrides += ["TRAINER.BiMC.PCDMOE.BASE_DIRECTION_METRIC", "True"]
     if args.resume:
         overrides += ['TRAINER.BiMC.CHECKPOINT.RESUME', args.resume]
     if args.support_manifest:
@@ -259,11 +258,17 @@ def run_training(cfg, *, score_v3=False, replay_v5=None):
     if replay_v5:
         option = cfg.TRAINER.BiMC.PCDMOE
         if not (option.SEMANTIC_RELATION_TRANSFER and option.SHOT_AWARE_PROTOTYPES
-                and option.BASE_DIRECTION_METRIC and cfg.TRAINER.BiMC.CHECKPOINT.RESUME):
-            raise ValueError("--replay_v5 requires a v6 configuration and a Base checkpoint.")
+                and cfg.TRAINER.BiMC.CHECKPOINT.RESUME):
+            raise ValueError("--replay_v5 requires a shot-aware configuration and a Base checkpoint.")
+        if option.VISUAL_READOUT == "legacy" and not option.BASE_DIRECTION_METRIC:
+            cfg = cfg.clone()
+            cfg.defrost()
+            cfg.TRAINER.BiMC.PCDMOE.BASE_DIRECTION_METRIC = True
+            cfg.freeze()
         original = cfg.clone()
         original.defrost()
         original.TRAINER.BiMC.PCDMOE.BASE_DIRECTION_METRIC = False
+        original.TRAINER.BiMC.PCDMOE.VISUAL_READOUT = "legacy"
         original.TRAINER.BiMC.CHECKPOINT.ENABLE = False
         original.DATASET.SUPPORT_MANIFEST_AUTO_SAVE = False
         original.freeze()
@@ -279,6 +284,7 @@ def run_training(cfg, *, score_v3=False, replay_v5=None):
         original.defrost()
         original.TRAINER.BiMC.PCDMOE.SHOT_AWARE_PROTOTYPES = False
         original.TRAINER.BiMC.PCDMOE.BASE_DIRECTION_METRIC = False
+        original.TRAINER.BiMC.PCDMOE.VISUAL_READOUT = "legacy"
         original.DATASET.SUPPORT_MANIFEST_AUTO_SAVE = False
         original.freeze()
         engine = Runner(original)
@@ -289,6 +295,7 @@ def run_training(cfg, *, score_v3=False, replay_v5=None):
         engine.cfg = cfg.clone()
         engine.cfg.defrost()
         engine.cfg.TRAINER.BiMC.PCDMOE.BASE_DIRECTION_METRIC = False
+        engine.cfg.TRAINER.BiMC.PCDMOE.VISUAL_READOUT = "legacy"
         engine.cfg.freeze()
         bank = engine._semantic_relation_classifier(engine._resume_state_dict_list)
         result = engine.inference_task_bilevel(session, bank)

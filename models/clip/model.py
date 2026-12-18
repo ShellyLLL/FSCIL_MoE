@@ -1115,7 +1115,9 @@ class VisionTransformer(nn.Module):
         return features
 
     def forward(self, x: torch.Tensor, all_layer_outputs=False,
-                return_moe_aux=False, return_reference=False):
+                return_moe_aux=False, return_reference=False, return_cls=False):
+        if return_cls and (all_layer_outputs or return_moe_aux or return_reference):
+            raise ValueError("return_cls requires a single visual output.")
         x = self._embed_image_tokens(x)
 
         has_moe = any(block.moe_adapter is not None for block in self.transformer.resblocks)
@@ -1139,6 +1141,8 @@ class VisionTransformer(nn.Module):
                 return (adapted_outputs, moe_aux_list) if return_moe_aux else adapted_outputs
             adapted_tokens = adapted_x.permute(1, 0, 2)
             adapted_feature = self.ln_post(adapted_tokens[:, 0, :])
+            if return_cls:
+                return (adapted_feature @ self.proj if self.proj is not None else adapted_feature), adapted_feature
             if self.proj is not None:
                 adapted_feature = adapted_feature @ self.proj
             return (adapted_feature, moe_aux_list) if return_moe_aux else adapted_feature
@@ -1206,6 +1210,8 @@ class VisionTransformer(nn.Module):
             tokens, moe_aux_list = self.transformer(tokens)
             tokens = tokens.permute(1, 0, 2)
             feature = self.ln_post(tokens[:, 0, :])
+            if return_cls:
+                return (feature @ self.proj if self.proj is not None else feature), feature
             if self.proj is not None:
                 feature = feature @ self.proj
             if return_reference:

@@ -61,6 +61,7 @@ TRAINER:
       SEMANTIC_RELATION_TRANSFER: true
       SHOT_AWARE_PROTOTYPES: true
       BASE_DIRECTION_METRIC: false
+      VISUAL_READOUT: multiscale
       ROBUST_RD: True
       RD_QUANTILE: 0.95
       ACTIVATION_WEIGHT: 0.05
@@ -94,7 +95,7 @@ TRAINER:
 
     CHECKPOINT:
       ENABLE: True
-      DIR: "checkpoints/pcmoe_relation_paired"
+      DIR: "checkpoints/pcmoe_relation_v7"
       RESUME: ""
       SAVE_EVERY_SESSION: True
 
