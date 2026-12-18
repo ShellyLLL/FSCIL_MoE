@@ -1,7 +1,7 @@
 """Deployment-only PC-MoE readout, paired scoring and birth-state isolation."""
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import torch
 import torch.nn.functional as F
@@ -10,47 +10,72 @@ from engine.engine import Runner
 from main import setup_cfg
 from models.bimc import BiMC
 from models.clip.model import VisionTransformer, VisualMoEAdapter
-from models.pcdmoe import (base_visual_direction, deployment_metric, metric_unit,
-                           shared_visual_metric, transfer_visual_prototypes)
+from models.pcdmoe import metric_unit, shared_visual_metric, transfer_visual_prototypes
 
 
 class ReadoutTests(TestCase):
-    def test_metric_factor_applies_dispersion_once_and_bounds_graph(self):
-        gen = torch.Generator().manual_seed(71)
-        x = F.normalize(torch.randn(60, 12, generator=gen) + 2, dim=-1)
+    def test_all_profiles_share_one_readout_and_metric(self):
+        for name in ("cub200", "cifar100", "miniimagenet"):
+            suffix = name + ("_5shot" if name == "cub200" else "")
+            cfg = setup_cfg(f"configs/datasets/{name}.yaml", f"configs/trainers/pcdmoe_{suffix}.yaml")
+            runner = Runner.__new__(Runner)
+            runner.cfg = cfg
+            runner._validate_semantic_relation_config()
+            self.assertEqual(runner._readout(), "multiscale")
+            self.assertEqual(runner._pcdmoe().PROTOTYPE_VIEWS, 2)
+            self.assertFalse(runner._pcdmoe().BASE_DIRECTION_METRIC)
+            cfg.defrost()
+            cfg.TRAINER.BiMC.PCDMOE.VISUAL_READOUT = "hidden"
+            with self.assertRaisesRegex(ValueError, "multiscale"):
+                runner._validate_semantic_relation_config()
+
+    def test_shared_profile_keeps_dataset_and_cli_precedence(self):
+        cfg = setup_cfg("configs/datasets/cifar100.yaml", "configs/trainers/pcdmoe_cifar100.yaml",
+                        ["DATASET.ROOT", "custom/path", "TRAINER.BiMC.PCDMOE.RELATION_EPOCHS", "3"])
+        self.assertEqual(cfg.DATASET.ROOT, "custom/path")
+        self.assertEqual(cfg.DATASET.NUM_INIT_CLS, 60)
+        self.assertEqual(cfg.TRAINER.BiMC.PCDMOE.RELATION_EPOCHS, 3)
+        self.assertEqual(cfg.TRAINER.BiMC.PERFORMANCE_ACCEPTANCE.SESSION_BASELINE, [])
+        self.assertNotIn("_BASE_", cfg)
+        self.assertTrue(cfg.is_frozen())
+
+    def test_rejects_projection_mismatch_before_scoring(self):
+        self.runner._deployment_classifier([self.base])
+        self.base["deployment"]["image_proto"] = torch.eye(6)[:2]
+        with self.assertRaisesRegex(ValueError, "deployment center"):
+            self.runner._validate_deployment(self.base, 0)
+
+    def test_bounded_graph_in_whitened_coordinates(self):
+        x = F.normalize(torch.randn(60, 12, generator=torch.Generator().manual_seed(71)) + 2, dim=-1)
         ids = torch.arange(6).repeat_interleave(10)
         centers = F.normalize(x.reshape(6, 10, 12).mean(1), dim=-1)
-        old = shared_visual_metric(x, ids, .5, 1., 0.)
-        mean = base_visual_direction(centers, old)
-        m = old["matrix"]
-        metric = deployment_metric(x, ids, centers)
-        new = metric["matrix"]
-        expected = m @ (torch.eye(12) - mean.outer(mean)) @ m.T
-        torch.testing.assert_close(new @ new.T, expected)
+        metric = shared_visual_metric(x, ids, .5, 1., 0.)
         graph = transfer_visual_prototypes(centers, torch.eye(6), 20 * torch.eye(12), metric)
         cos = (metric_unit(centers, metric) * metric_unit(graph, metric)).sum(1)
         self.assertGreaterEqual(cos.min().item(), (1 - .05**2)**.5 - 1e-6)
 
     @torch.no_grad()
-    def test_hidden_uses_same_adapted_pass_and_keeps_projected_reference(self):
-        visual = VisionTransformer(4, 2, 8, 1, 1, 4)
-        owner = SimpleNamespace(device="cpu", clip_model=SimpleNamespace(visual=visual, dtype=torch.float))
-        images = torch.randn(3, 3, 4, 4)
-        for adapter in (None, VisualMoEAdapter(8, num_experts=2, reduction=2, descriptor_dim=2)):
-            visual.transformer.resblocks[0].moe_adapter = adapter
-            visual.eval()
-            out, hidden = visual(images, return_cls=True)
-            torch.testing.assert_close(hidden @ visual.proj, visual(images))
-            torch.testing.assert_close(out, visual(images))
-            mirror, flipped = visual(images.flip(-1), return_cls=True)
-            feature, ref = BiMC.visual_readout(owner, images, 2, "hidden")
-            torch.testing.assert_close(feature, F.normalize(F.normalize(hidden) + F.normalize(flipped)))
-            torch.testing.assert_close(ref, F.normalize(out) + F.normalize(mirror))
+    def test_exact_original_multiscale_order_with_adapters(self):
+        visual = VisionTransformer(8, 2, 8, 1, 1, 4)
+        visual.transformer.resblocks[0].moe_adapter = VisualMoEAdapter(8, num_experts=2, reduction=2, descriptor_dim=2)
+        visual.eval()
+        owner = SimpleNamespace(device="cpu", extract_img_feature=visual)
+        images = torch.randn(3, 3, 8, 8)
+        crop = F.interpolate(images[..., 1:7, 1:7], size=(8, 8), mode="bicubic", align_corners=False)
+        pool = None
+        for i, view in enumerate((images, images.flip(-1), crop, crop.flip(-1))):
+            x = F.normalize(visual(view).float(), dim=-1)
+            pool = x if pool is None else pool + x
+            if i == 1:
+                original = pool
+        feature, ref = BiMC.visual_readout(owner, images)
+        self.assertTrue(torch.equal(feature, F.normalize(pool, dim=-1)))
+        self.assertTrue(torch.equal(original, ref))
 
     def test_multiscale_preserves_context_and_counts_one_source_per_image(self):
         images = torch.randn(3, 3, 14, 14)
         owner = SimpleNamespace(device="cpu", extract_img_feature=Mock(side_effect=lambda x: x.flatten(1)))
-        out, ref = BiMC.visual_readout(owner, images, 2, "multiscale")
+        out, ref = BiMC.visual_readout(owner, images)
         zoom = F.interpolate(images[:, :, 2:12, 2:12], size=(14, 14), mode="bicubic", align_corners=False)
         def pair(x):
             return F.normalize(x.flatten(1)) + F.normalize(x.flip(-1).flatten(1))
@@ -110,6 +135,15 @@ class ReadoutTests(TestCase):
             self.runner._deployment_classifier([self.base])
         self.assertTrue(torch.equal(rng, torch.get_rng_state()))
         self.assertNotIn("deployment", self.base)
+
+    def test_paired_summary_never_splices_incomplete_checkpoint_curves(self):
+        rows = [dict(v7_acc=82., before_direction_acc=83., v5_acc=82.),
+                dict(v7_acc=78., before_direction_acc=75.)]
+        with patch("builtins.print") as report:
+            Runner._report_paired_curves("Paired", rows)
+        self.assertEqual(report.call_count, 2)
+        report.assert_any_call("=> [Paired][before_direction] accuracy=[83.0, 75.0] AA=79.000 PD=8.000")
+        report.assert_any_call("=> [Paired][v7] accuracy=[82.0, 78.0] AA=80.000 PD=4.000")
 
     def test_diagnostics_never_select_the_better_reference_classifier(self):
         from utils.evaluator import AccuracyEvaluator

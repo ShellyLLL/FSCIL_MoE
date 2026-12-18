@@ -1,7 +1,6 @@
 DATASET:
   NAME: "MiniImagenet"
-  # ROOT: "/home/chenyiyang/dataset/"
-  ROOT: "data/miniimagenet/"
+  ROOT: "./data"
   GPT_PATH: "description/modified_miniimagent_output_final.json"
   NUM_CLASSES: 100
   NUM_INIT_CLS: 60

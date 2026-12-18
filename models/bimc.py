@@ -344,13 +344,6 @@ class BiMC(nn.Module):
             raise ValueError("PROTOTYPE_VIEWS must be 1 or 2.")
         return views
 
-    @staticmethod
-    def _state_class_ids(state, device=None):
-        if not state:
-            return torch.empty(0, dtype=torch.long, device=device)
-        ids = state.get("class_ids", state.get("class_index", []))
-        return torch.as_tensor(ids, dtype=torch.long, device=device).reshape(-1)
-
     def expandable_blocks(self):
         return [index for index, block in enumerate(self.clip_model.visual.transformer.resblocks)
                 if getattr(block, "moe_adapter", None) is not None]
@@ -480,15 +473,6 @@ class BiMC(nn.Module):
             adapter = getattr(block, "moe_adapter", None)
             if adapter is not None:
                 adapter.rebuild_topology(topology.get(str(index), topology.get(index)))
-
-    @torch.no_grad()
-    def extract_teacher_features(self, images):
-        # The reference stream is computed alongside the adapted stream.  Do
-        # not temporarily detach adapters from live Transformer blocks.
-        _, reference_features = self.clip_model.encode_image(
-            images.to(self.device), return_reference=True
-        )
-        return reference_features
 
     def extract_img_feature_train(self, images, return_reference=False):
         output = self.clip_model.encode_image(
@@ -620,45 +604,25 @@ class BiMC(nn.Module):
         }
 
     @torch.no_grad()
-    def forward_ours(self, images, image_proto):
-        """Compatibility inference entry point; classification is visual-only."""
-        img_feat = F.normalize(self.extract_img_feature(images), dim=-1)
-        visual_proto = F.normalize(torch.as_tensor(image_proto, device=self.device), dim=-1)
-        return 100.0 * img_feat @ visual_proto.t()
-
-    @torch.no_grad()
     def extract_img_feature(self, images):
         return self.clip_model.encode_image(images.to(self.device))
 
     @torch.no_grad()
-    def visual_readout(self, images, views, readout):
-        """One embedding per source. Reuse the unscaled views for paired v5 diagnostics."""
-        if views not in (1, 2) or readout not in ("multiscale", "hidden"):
-            raise ValueError("Invalid visual readout or view count.")
+    def visual_readout(self, images):
+        """One four-view projected embedding per source, plus the global pair for diagnostics."""
         images = images.to(self.device)
-        crops = [images]
-        if readout == "multiscale":
-            # Keep the global context. Also render the central 5/7 at CLIP resolution.
-            height, width = images.shape[-2:]
-            dy, dx = height // 7, width // 7
-            center = images[..., dy:height-dy, dx:width-dx]
-            crops.append(F.interpolate(center, size=(height, width), mode="bicubic", align_corners=False))
+        height, width = images.shape[-2:]
+        dy, dx = height // 7, width // 7
+        center = images[..., dy:height-dy, dx:width-dx]
+        crop = F.interpolate(center, size=(height, width), mode="bicubic", align_corners=False)
 
-        pooled = reference = None
-        for index, crop in enumerate(crops):
-            for view in range(views):
-                x = crop.flip(-1) if view else crop
-                if readout == "hidden":
-                    out, hidden = self.clip_model.visual(x.to(self.clip_model.dtype), return_cls=True)
-                    hidden = F.normalize(hidden.float(), dim=-1)
-                else:
-                    out = self.extract_img_feature(x)
-                projected = F.normalize(out.float(), dim=-1)
-                if index == 0:
-                    reference = projected if reference is None else reference + projected
-                feature = hidden if readout == "hidden" else projected
-                pooled = feature if pooled is None else pooled + feature
-        return F.normalize(pooled, dim=-1), reference
+        def encode(view):
+            return F.normalize(self.extract_img_feature(view).float(), dim=-1)
+
+        # Preserve the accumulation order of the validated CUB readout.
+        global_pair = encode(images) + encode(images.flip(-1))
+        pooled = global_pair + encode(crop) + encode(crop.flip(-1))
+        return F.normalize(pooled, dim=-1), global_pair
 
     def parse_batch(self, batch):
         # NumPy-backed FSCIL datasets can yield int32 labels on Windows.  Keep

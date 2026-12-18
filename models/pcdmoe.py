@@ -336,19 +336,6 @@ def base_visual_direction(base_centers, metric):
     return mean
 
 
-@torch.no_grad()
-def deployment_metric(features, labels, centers):
-    """Whiten and factor the shared cosine metric before fitting the graph."""
-    metric = shared_visual_metric(features, labels, power=.5, ridge=1., centering=0.)
-    mean = base_visual_direction(centers, metric)
-    # A = I - mm^T is the desired metric tensor. Applying A to both
-    # inputs would square its eigenvalues. Use the symmetric square root.
-    matrix = metric["matrix"]
-    scale = 1 + (1 - mean.square().sum()).clamp_min(0).sqrt()
-    metric["matrix"] = matrix - (matrix @ mean)[:, None] * mean / scale
-    return metric
-
-
 def deployment_unit(unit_features, direction):
     """Apply the same rank-one metric to whitened queries and prototypes."""
     if direction is None:

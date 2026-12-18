@@ -492,10 +492,6 @@ class VisualMoEAdapter(nn.Module):
             self.assert_descriptors_ready()
         return torch.stack([descriptor.standardized_score(x) for descriptor in self.descriptors], dim=-1)
 
-    def expansion_statistics(self, x):
-        scores = self.descriptor_scores(x, require_ready=True)
-        return scores, scores.mean(dim=0)
-
     @torch.no_grad()
     def set_base_feature_stats(self, values):
         values = torch.as_tensor(values, device=self.base_feature_std.device, dtype=torch.float32)
@@ -506,20 +502,6 @@ class VisualMoEAdapter(nn.Module):
         std = values.std(dim=0, unbiased=False).clamp_min(self.descriptor_eps)
         self.base_feature_std.copy_(std)
         self.base_feature_stats_ready.fill_(True)
-
-    @torch.no_grad()
-    def select_descriptor_anchor(self, session_features):
-        """Select the historical RD with the minimum Session-mean standardized error."""
-        scores = self.descriptor_scores(session_features, require_ready=True).float()
-        if scores.ndim != 2 or scores.size(0) == 0 or not torch.isfinite(scores).all():
-            raise ValueError("RD anchor selection requires finite [session, experts] scores.")
-        mean_scores = scores.mean(dim=0)
-        anchor_id = int(torch.argmin(mean_scores).item())
-        return anchor_id, mean_scores.detach()
-
-    @torch.no_grad()
-    def update_descriptor_stats(self, errors, expert_id):
-        return self.descriptors[int(expert_id)].update_reference(errors)
 
     def routing_outputs(self, route_features):
         """One normalized Softmax distribution over every historical and new expert."""
@@ -634,26 +616,6 @@ class VisualMoEAdapter(nn.Module):
             raise RuntimeError("Historical relative router responsibilities changed after expert expansion.")
         new_mass = current[:, old_count:].sum(-1) if self.num_experts > old_count else current.new_zeros(current.size(0))
         return new_mass.mean()
-
-    @torch.no_grad()
-    def old_anchor_response(self, anchor_mean, anchor_var):
-        if anchor_mean is None or anchor_mean.numel() == 0:
-            return 0.0
-        anchors = self._anchor_points(anchor_mean, anchor_var).to(device=self.residual_scale.device)
-        _, weights = self.routing_outputs(anchors)
-        return float(weights[:, -1].mean().item())
-
-    @torch.no_grad()
-    def old_anchor_residual_response(
-        self, route_anchor_mean, route_anchor_var,
-        expert_anchor_mean, expert_anchor_var,
-    ):
-        route_anchors = self._anchor_points(route_anchor_mean, route_anchor_var).to(device=self.residual_scale.device)
-        expert_anchors = self._anchor_points(expert_anchor_mean, expert_anchor_var).to(device=self.residual_scale.device)
-        if self.num_experts <= self.base_expert_count:
-            return 0.0
-        residual = self._historical_mixture_delta(route_anchors,expert_anchors)
-        return float(residual.float().norm(dim=-1).mean().item())
 
     def set_inference_expert_mask(self, disabled_expert_ids):
         """Disable selected expert residuals for evaluation-only ablations.
@@ -771,19 +733,6 @@ class VisualMoEAdapter(nn.Module):
         self.expert_anchor_ids.append(anchor_expert_id)
         self.set_newest_trainable()
         return self.num_experts - 1
-
-    def newest_parameters(self, include_descriptor=False):
-        parameters = list(self.experts[-1].parameters()) + list(self.router.columns[-1].parameters())
-        if include_descriptor:
-            parameters += self.descriptors[-1].trainable_parameters()
-        return parameters
-
-    def historical_named_parameters(self):
-        newest = self.num_experts - 1
-        prefixes = (f"experts.{newest}.", f"router.columns.{newest}.", f"descriptors.{newest}.")
-        for name, parameter in self.named_parameters():
-            if not name.startswith(prefixes):
-                yield name, parameter
 
     def export_topology(self):
         return {
@@ -1115,9 +1064,7 @@ class VisionTransformer(nn.Module):
         return features
 
     def forward(self, x: torch.Tensor, all_layer_outputs=False,
-                return_moe_aux=False, return_reference=False, return_cls=False):
-        if return_cls and (all_layer_outputs or return_moe_aux or return_reference):
-            raise ValueError("return_cls requires a single visual output.")
+                return_moe_aux=False, return_reference=False):
         x = self._embed_image_tokens(x)
 
         has_moe = any(block.moe_adapter is not None for block in self.transformer.resblocks)
@@ -1141,8 +1088,6 @@ class VisionTransformer(nn.Module):
                 return (adapted_outputs, moe_aux_list) if return_moe_aux else adapted_outputs
             adapted_tokens = adapted_x.permute(1, 0, 2)
             adapted_feature = self.ln_post(adapted_tokens[:, 0, :])
-            if return_cls:
-                return (adapted_feature @ self.proj if self.proj is not None else adapted_feature), adapted_feature
             if self.proj is not None:
                 adapted_feature = adapted_feature @ self.proj
             return (adapted_feature, moe_aux_list) if return_moe_aux else adapted_feature
@@ -1210,8 +1155,6 @@ class VisionTransformer(nn.Module):
             tokens, moe_aux_list = self.transformer(tokens)
             tokens = tokens.permute(1, 0, 2)
             feature = self.ln_post(tokens[:, 0, :])
-            if return_cls:
-                return (feature @ self.proj if self.proj is not None else feature), feature
             if self.proj is not None:
                 feature = feature @ self.proj
             if return_reference:

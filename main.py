@@ -36,7 +36,6 @@ def extend_cfg(cfg):
     cfg.DEVICE = CN()
     cfg.DEVICE.DEVICE_NAME = ''
     cfg.DEVICE.GPU_ID = ''
-    cfg.METHOD = ''
     cfg.SEED = -1
 
     cfg.DATASET = CN()
@@ -160,8 +159,7 @@ def extend_cfg(cfg):
     cfg.TRAINER.BiMC.PERFORMANCE_ACCEPTANCE.CHECK_FINAL_PD = True
     cfg.TRAINER.BiMC.PERFORMANCE_ACCEPTANCE.ALLOW_EQUAL = False
     cfg.TRAINER.BiMC.PERFORMANCE_ACCEPTANCE.TASK_BASELINE = []
-    cfg.TRAINER.BiMC.PERFORMANCE_ACCEPTANCE.SESSION_BASELINE = [
-        86.35, 84.09, 82.97, 80.47, 79.49, 78.34, 77.79, 77.99, 76.76, 76.77, 76.86]
+    cfg.TRAINER.BiMC.PERFORMANCE_ACCEPTANCE.SESSION_BASELINE = []
     cfg.TRAINER.BiMC.PERFORMANCE_ACCEPTANCE.MAX_FINAL_PD = 8.0
     cfg.TRAINER.BiMC.PERFORMANCE_ACCEPTANCE.MIN_FINAL_AA = 0.0
 
@@ -189,7 +187,6 @@ def extend_cfg(cfg):
     cfg.TRAINER.BiMC.LOSS = CN()
     cfg.TRAINER.BiMC.LOSS.CE_WEIGHT = 1.0
     cfg.TRAINER.BiMC.LOSS.LB_WEIGHT = 0.01
-    cfg.TRAINER.BiMC.LOSS.KD_WEIGHT = 0.5
 
     cfg.TRAINER.BiMC.END_SESSION = -1
 
@@ -199,9 +196,21 @@ def setup_cfg(dataset_cfg_file, method_cfg_file, opts=None):
     # YACS opens paths with the platform default encoding.  Trainer files carry
     # Chinese comments and are UTF-8, so explicitly load them to keep Windows
     # runs reproducible instead of depending on the active code page.
-    for cfg_file in (dataset_cfg_file, method_cfg_file):
-        with open(cfg_file, "r", encoding="utf-8") as file:
-            cfg.merge_from_other_cfg(CN.load_cfg(file))
+    def read_yaml(path):
+        with open(path, "r", encoding="utf-8") as file:
+            return CN.load_cfg(file)
+
+    cfg.merge_from_other_cfg(read_yaml(dataset_cfg_file))
+    trainer = read_yaml(method_cfg_file)
+    parent = trainer.pop("_BASE_", None)
+    if parent is not None:
+        if not isinstance(parent, str) or Path(parent).name != parent or not parent.endswith(".yaml"):
+            raise ValueError("_BASE_ must name a sibling YAML profile.")
+        common = read_yaml(Path(method_cfg_file).with_name(parent))
+        if "_BASE_" in common:
+            raise ValueError("Only one shared trainer profile is supported.")
+        cfg.merge_from_other_cfg(common)
+    cfg.merge_from_other_cfg(trainer)
     if opts:
         cfg.merge_from_list(opts)
     cfg.freeze()
