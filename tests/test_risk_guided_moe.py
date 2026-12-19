@@ -868,6 +868,41 @@ class UnifiedDynamicMoETests(unittest.TestCase):
                 invalid_calibration_runner._load_resume_checkpoint_if_requested()
 
             if use_relation:
+                # A serialized multiscale Base keeps the original deployment
+                # directions and graph. Incremental checkpoints cannot migrate.
+                for version in (7, 8):
+                    target = cfg.clone()
+                    target.defrost()
+                    option = target.TRAINER.BiMC.PCDMOE
+                    option.SHOT_AWARE_PROTOTYPES = True
+                    option.PROTOTYPE_VIEWS = 2
+                    option.VISUAL_READOUT = "multiscale"
+                    option.CONDITIONAL_PROTOTYPES = True
+                    target.TRAINER.BiMC.CHECKPOINT.RESUME = directory + f"/v{version}.pth"
+                    target.TRAINER.BiMC.CHECKPOINT.DIR = directory + "/v9"
+                    target.freeze()
+                    restored = Runner.__new__(Runner)
+                    restored.cfg, restored.device = target, torch.device("cpu")
+                    restored.model = restored.model_without_dp = make_bimc(ready_adapter())
+                    restored.data_manager = FakeCheckpointDataManager()
+                    payload = copy.deepcopy(saved_payload)
+                    policy = payload["expansion_policy"] = restored._expansion_policy()
+                    policy["semantic_relation_transfer"]["version"] = version
+                    state = payload["task_states"][0]
+                    bank = state["deployment"] = {k: state[k] for k in (
+                        "image_proto", "base_metric", "visual_relation_weight", "final_feature_anchors")}
+                    torch.save(payload, target.TRAINER.BiMC.CHECKPOINT.RESUME)
+                    restored._load_resume_checkpoint_if_requested()
+                    self.assertTrue(restored._rescore_base)
+                    self.assertNotIn("deployment", restored._resume_state_dict_list[0])
+                    for k in ("image_proto", "visual_relation_weight"):
+                        self.assertTrue(torch.equal(restored._base_deployment_source[k], bank[k]))
+                    payload = copy.deepcopy(resumed_payload)
+                    payload["expansion_policy"] = policy
+                    torch.save(payload, target.TRAINER.BiMC.CHECKPOINT.RESUME)
+                    with self.assertRaisesRegex(ValueError, "session_00"):
+                        restored._load_resume_checkpoint_if_requested()
+
                 # The v5 policy accepts a v3 Base unchanged but must not mix
                 # results from two different incremental classifiers.
                 cfg.defrost()

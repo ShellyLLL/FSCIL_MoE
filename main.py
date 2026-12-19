@@ -223,7 +223,7 @@ def main():
     parser.add_argument('--train_cfg', type=str, required=True, help="Path to the training configuration file")
     parser.add_argument('--resume', type=str, default='', help='Session checkpoint to resume from')
     parser.add_argument('--replay_v7', metavar='DIR',
-                        help='Compare v8 and unified v7 on the frozen checkpoints in DIR')
+                        help='Compare v9, v8 and unified v7 on the frozen checkpoints in DIR')
     parser.add_argument('--replay_v5', metavar='DIR',
                         help='Re-evaluate frozen v5 sessions from DIR, starting with --resume session_00.pth')
     parser.add_argument('--score_v3', action='store_true',
@@ -275,7 +275,7 @@ def run_training(cfg, *, score_v3=False, replay_v5=None, replay_v7=None):
         option = cfg.TRAINER.BiMC.PCDMOE
         if not (option.SEMANTIC_RELATION_TRANSFER and option.CONDITIONAL_PROTOTYPES
                 and option.VISUAL_READOUT == "multiscale"):
-            raise ValueError("--replay_v7 requires the unified v8 profile.")
+            raise ValueError("--replay_v7 requires the unified conditional prototype profile.")
         original = cfg.clone()
         original.defrost()
         original.TRAINER.BiMC.PCDMOE.CONDITIONAL_PROTOTYPES = False

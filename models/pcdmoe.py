@@ -364,12 +364,13 @@ def semantic_relation_graph(text_prototypes):
     return inverse_root[:, None] * adjacency * inverse_root[None, :]
 
 
-def transfer_visual_prototypes(visual, graph, weight, metric=None):
+def transfer_visual_prototypes(visual, graph, weight, metric=None, *, start=0):
     """Learn a bounded, signed graph correction in the original CLIP coordinates."""
     nodes = F.normalize(visual.float(), dim=-1)
     # The common component dominates a dense cosine graph of fine-grained
     # classes. Propagate only between-class variation through the graph.
-    message = graph @ (nodes - nodes.mean(dim=0, keepdim=True))
+    message = graph[start:] @ (nodes - nodes.mean(dim=0, keepdim=True))
+    nodes = nodes[start:]
     delta = F.normalize(message, dim=-1, eps=1e-6) @ weight
     # At W=0 the map is the identity. Limit the displacement of every unit
     # prototype, including unseen classes, to 0.1 (at most 5.74 degrees).

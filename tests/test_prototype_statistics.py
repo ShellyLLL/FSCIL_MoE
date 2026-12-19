@@ -92,8 +92,11 @@ class ConditionalStatisticsTests(TestCase):
             cfg = setup_cfg(f"configs/datasets/{name}.yaml", f"configs/trainers/pcdmoe_{trainer}.yaml")
             t = cfg.TRAINER.BiMC
             settings.append((t.PCDMOE, t.VISUAL_MOE, t.INCREMENTAL, t.OPTIM, t.LOSS))
-            self.assertTrue(t.PCDMOE.CONDITIONAL_PROTOTYPES and t.PCDMOE.BASE_TRANSFER_ENABLE)
-            self.assertTrue(t.CHECKPOINT.DIR.endswith("_v8"))
+            self.assertTrue(t.PCDMOE.CONDITIONAL_PROTOTYPES)
+            self.assertFalse(t.PCDMOE.BASE_TRANSFER_ENABLE)
+            self.assertEqual(t.OPTIM.LR_BASE_MOE, 1e-4)
+            self.assertEqual(t.PCDMOE.BASE_SEMANTIC_CE_WEIGHT, .5)
+            self.assertTrue(t.CHECKPOINT.DIR.endswith("_v9"))
         self.assertEqual(settings[0], settings[1])
         self.assertEqual(settings[1], settings[2])
         with patch("engine.engine.Runner") as ctor, patch("main.set_seed"), patch("main.set_gpu"):
@@ -146,3 +149,15 @@ class ConditionalStatisticsTests(TestCase):
         self.assertTrue(r._matches_previous_training_profile(previous, current))
         previous["data"]["incremental_shot"] += 1
         self.assertFalse(r._matches_previous_training_profile(previous, current))
+
+    def test_birth_rows_use_the_complete_graph_including_historical_nodes(self):
+        from models.pcdmoe import semantic_relation_graph
+        graph = semantic_relation_graph(self.text)
+        w = torch.eye(12) * .02
+        new = transfer_visual_prototypes(self.p, graph, w, self.metric, start=3)
+        expected = transfer_visual_prototypes(self.p, graph, w, self.metric)[3:]
+        torch.testing.assert_close(new, expected)
+        changed = self.p.clone()
+        changed[:3].neg_()
+        self.assertFalse(torch.allclose(
+            new, transfer_visual_prototypes(changed, graph, w, self.metric, start=3)))

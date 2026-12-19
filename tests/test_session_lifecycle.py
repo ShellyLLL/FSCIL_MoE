@@ -372,6 +372,15 @@ class SessionLifecycleTests(unittest.TestCase):
             self.fail("Diagnostic-only drift must leave the trained expert deployed.")
 
         runner._admit_incremental_expert = unexpected_admission
+        if use_relation:
+            settings = cfg.TRAINER.BiMC.PCDMOE
+            settings.CONDITIONAL_PROTOTYPES = True
+            settings.VISUAL_READOUT = "multiscale"
+            settings.BASE_SEMANTIC_CE_WEIGHT = .5
+            model.template = ["a photo of a {}."]
+            model.inference_text_feature = lambda names, template, first: (
+                F.normalize(torch.ones(len(names), 8) + .1 * torch.eye(8)[first:first+len(names)], dim=1), None)
+            base_state["base_metric"] = dict(matrix=torch.eye(8), center=torch.zeros(8))
         novel_a = make_batch(1, torch.tensor([0.,1.,0.,0.,0.,0.,0.,0.]), 20)
         novel_b = make_batch(2, torch.tensor([0.,0.,1.,0.,0.,0.,0.,0.]), 30)
         result = runner.train_incremental_task(
@@ -379,6 +388,9 @@ class SessionLifecycleTests(unittest.TestCase):
             ["novel_a", "novel_b"], [base_state],
         )
         self.assertEqual(len(result["expanded"]), 2)
+        if use_relation:
+            for info in result["training"].values():
+                self.assertTrue(all(value > 0 for value in info["semantic_ce_loss"]))
         self.assertFalse(result["feature_space_acceptance"]["within_target"])
         self.assertFalse(result["historical_feature_space_acceptance"]["within_target"])
         self.assertEqual(sequential_checks, ["block0_trained_and_frozen_before_block1_decision"])

@@ -137,7 +137,7 @@ class ReadoutTests(TestCase):
         self.assertTrue(bank["image_proto"].is_cuda)
         self.assertFalse(base["deployment"]["statistics"]["means"].is_cuda)
         saved = dict(base["deployment"])
-        del saved["statistics"], saved["axis_strength"]
+        del saved["statistics"], saved["axis_strength"], saved["score_centers"]
         r._fit_deployment([base], saved=saved)
         r._validate_deployment(base, 0)
         inc = dict(class_ids=torch.tensor([4]), text_features=torch.eye(4)[2:3],
@@ -146,6 +146,8 @@ class ReadoutTests(TestCase):
             dict(image=torch.rand(2, 4), label=torch.tensor([4, 4]), source_id=torch.tensor([6, 7]))]
         full = r._deployment_classifier([base, inc])
         self.assertTrue(full["image_proto"].is_cuda)
+        self.assertTrue(full["score_centers"].is_cuda)
+        self.assertFalse(inc["deployment"]["score_centers"].is_cuda)
         self.assertFalse(inc["deployment"]["estimated_proto"].is_cuda)
         r._validate_deployment(inc, 1)
 
@@ -241,3 +243,53 @@ class ReadoutTests(TestCase):
         deployment["statistics"]["between"][0, 1] = float("nan")
         with self.assertRaisesRegex(ValueError, "conditional prototype"):
             self.runner._validate_deployment(self.base, 0)
+
+    def test_v9_keeps_exact_v7_base_and_all_earlier_scoring_rows(self):
+        from models.pcdmoe import deployment_unit
+        from utils.evaluator import AccuracyEvaluator
+        r = self.runner
+        base = self.base
+        cfg = r.cfg.clone()
+        cfg.defrost()
+        cfg.TRAINER.BiMC.PCDMOE.CONDITIONAL_PROTOTYPES = False
+        original = r.cfg
+        r.cfg = cfg
+        try:
+            v7 = r._deployment_classifier([base])
+            saved = base.pop("deployment")
+            expected = deployment_unit(metric_unit(v7["image_proto"], v7["base_metric"]), v7["base_direction"])
+        finally:
+            r.cfg = original
+        r._base_deployment_source = saved
+        with patch.object(r, "_fit_relation_space", side_effect=AssertionError("must preserve fitted Base")):
+            restored = r._deployment_classifier([base])
+        self.assertTrue(torch.equal(restored["score_centers"], expected))
+        self.assertIsNone(r._base_deployment_source)
+        groups = [[9, 2], [4], [1]]
+        r.data_manager.class_index_in_task = groups
+        r.evaluator = AccuracyEvaluator(groups)
+        session = r.inference_task_bilevel(0, restored)["relation_diagnostics"]
+        self.assertEqual(session["v7_acc"], session["v9_acc"])
+        states = [base]
+        manifest = r.data_manager.get_support_manifest()
+        r.data_manager.get_support_manifest = lambda: manifest
+        for t, cid in enumerate((4, 1), 1):
+            sources = torch.arange(t * 5 + 1, t * 5 + 6)
+            manifest["sessions"][str(t)] = {str(cid): sources.tolist()}
+            labels = torch.full((5,), cid)
+            z = F.normalize(torch.randn(5, 4, generator=torch.Generator().manual_seed(t)))
+            r.data_manager.get_dataloader.return_value = [dict(image=z, label=labels, source_id=sources)]
+            states.append(dict(class_ids=torch.tensor([cid]), text_features=z[:1],
+                               image_proto=z[:1], support_count=torch.tensor([5]),
+                               final_feature_anchors=dict(labels=labels[:2], source_ids=sources[:2])))
+            previous_rows = restored["score_centers"].clone()
+            previous_ids = restored["class_ids"]
+            restored = r._deployment_classifier(states)
+            rows = r._targets_to_columns(previous_ids, restored)
+            self.assertTrue(torch.equal(previous_rows, restored["score_centers"][rows]))
+            r._validate_deployment(states[-1], t)
+            self.assertTrue(torch.equal(r._deployment_classifier(states)["score_centers"],
+                                        restored["score_centers"]))
+        states[-1]["deployment"]["score_centers"].zero_()
+        with self.assertRaisesRegex(ValueError, "scoring centers"):
+            r._validate_deployment(states[-1], 2)

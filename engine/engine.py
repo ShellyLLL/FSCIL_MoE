@@ -468,7 +468,7 @@ class Runner:
             }
             if self._readout() != "legacy":
                 policy["semantic_relation_transfer"].update(
-                    version=8 if self._conditional_nodes() else 7, readout=self._readout())
+                    version=9 if self._conditional_nodes() else 7, readout=self._readout())
         return policy
 
     def _class_heldout_recipe(self):
@@ -747,6 +747,13 @@ class Runner:
         legacy["semantic_temperature"] = 0.07
         legacy["optimizer"]["lr_base_moe"] = 1e-4
         legacy["incremental"].update(routing_preservation_weight=1., layer_feature_preservation_weight=1.)
+        if saved == legacy:
+            return True
+        # The other supported source is the v7 CUB / v8 shared profile.
+        legacy["pcdmoe"]["BASE_TRANSFER_ENABLE"] = True
+        legacy["semantic_temperature"] = 0.15
+        legacy["optimizer"]["lr_base_moe"] = 3e-5
+        legacy["incremental"].update(routing_preservation_weight=2., layer_feature_preservation_weight=8.)
         return saved == legacy
 
     def _load_resume_checkpoint_if_requested(self):
@@ -847,8 +854,8 @@ class Runner:
         source_version = saved_relation.get("version") if isinstance(saved_relation, dict) else None
         target_version = configured_policy.get("semantic_relation_transfer", {}).get("version")
         old_hidden = source_version == 7 and saved_relation.get("readout") == "hidden"
-        migrate_readout = (target_version in (7, 8) and (source_version in (3, 5, 6) or old_hidden
-                            or (source_version == 7 and target_version == 8)))
+        migrate_readout = (target_version in (7, 9) and (source_version in (3, 5, 6) or old_hidden
+                            or (source_version in (7, 8) and target_version == 9)))
         if migrate_readout or (source_version, target_version) in ((3, 5), (3, 6), (5, 6)):
             # Only Session 0 has a complete, reproducible history in one file.
             if completed_session != 0:
@@ -891,10 +898,10 @@ class Runner:
             if refit_base and self._checkpoint_enabled() and path.resolve().parent == self._checkpoint_dir().resolve():
                 raise ValueError("Set TRAINER.BiMC.CHECKPOINT.DIR to a separate directory for the refitted Base.")
         # Older Base templates are reused as-is. Only a new Base run trains
-        # the unified objective. Never relax compatibility for v8 resumes.
+        # the unified objective. Require exact compatibility for native resumes.
         replay = (not self._checkpoint_enabled() and target_version in (5, 7)
                   and not _cfg_value(self.cfg.DATASET, "SUPPORT_MANIFEST_AUTO_SAVE", True))
-        if (checkpoint_policy != configured_policy and source_version in (3, 5, 6, 7)
+        if (checkpoint_policy != configured_policy and source_version in (3, 5, 6, 7, 8)
                 and (replay or (migrate_readout and completed_session == 0))
                 and self._matches_previous_training_profile(checkpoint_policy, configured_policy)):
             print("=> [Compatibility] Frozen legacy Base training profile and FOMAML templates.")
@@ -1137,8 +1144,16 @@ class Runner:
             if relation_state:
                 if migrate_readout:
                     # Only Base can be rebuilt with all original training sources.
-                    state.pop("deployment", None)
-                elif source_version in (7, 8):
+                    previous = state.pop("deployment", None)
+                    if source_version in (7, 8) and saved_relation.get("readout") == "multiscale":
+                        # Keep the actual S0 readout, including its fitted W and whitening.
+                        if not isinstance(previous, dict):
+                            raise ValueError("Missing multiscale Base deployment.")
+                        self._base_deployment_source = {k: previous.get(k) for k in (
+                            "image_proto", "base_metric", "visual_relation_weight", "final_feature_anchors")}
+                        self._validate_deployment({**state, "deployment": self._base_deployment_source},
+                                                  0, raw_base=True)
+                elif source_version in (7, 9):
                     self._validate_deployment(state, session_index)
                 if session_index == 0:
                     weight = state.get("visual_relation_weight")
@@ -2874,7 +2889,7 @@ class Runner:
     def _conditional_nodes(self):
         return self._readout() == "multiscale" and _cfg_value(self._pcdmoe(), "CONDITIONAL_PROTOTYPES", False)
 
-    def _validate_deployment(self, state, session):
+    def _validate_deployment(self, state, session, *, raw_base=False):
         """Check the extra frozen statistics before allowing incremental resume."""
         bank = state.get("deployment")
         dim = state["image_proto"].shape[1]
@@ -2884,7 +2899,9 @@ class Runner:
                     and tensor.shape == shape and torch.isfinite(tensor).all())
 
         required = {"image_proto"}
-        if self._conditional_nodes():
+        conditional = self._conditional_nodes() and not raw_base
+        if conditional:
+            required.add("score_centers")
             if session:
                 required.add("estimated_proto")
             else:
@@ -2896,14 +2913,19 @@ class Runner:
                 or not torch.allclose(bank["image_proto"].norm(dim=-1),
                                       torch.ones_like(bank["image_proto"][:, 0]), atol=1e-4)):
             raise ValueError(f"Invalid deployment center bank for session {session}.")
+        if conditional:
+            centers = bank["score_centers"]
+            if (not valid(centers, bank["image_proto"].shape)
+                    or not torch.allclose(centers.norm(dim=1), torch.ones_like(centers[:, 0]), atol=1e-5)):
+                raise ValueError("Invalid frozen scoring centers.")
         if session:
-            if self._conditional_nodes():
+            if conditional:
                 nodes = bank["estimated_proto"]
                 if (not valid(nodes, bank["image_proto"].shape)
                         or not torch.allclose(nodes.norm(dim=1), torch.ones_like(nodes[:, 0]), atol=1e-4)):
                     raise ValueError("Invalid frozen conditional visual nodes.")
             return
-        if self._conditional_nodes():
+        if conditional:
             stats = bank["statistics"]
             if (not isinstance(bank["axis_strength"], float) or not 0 <= bank["axis_strength"] <= 1
                     or not isinstance(stats, dict) or set(stats) != {"means", "within", "between"}
@@ -2965,6 +2987,8 @@ class Runner:
         means = torch.stack([x[columns == i].mean(0) for i in range(count)])
         centers = F.normalize(means, dim=-1)
         deployment = {"image_proto": centers} if saved is None else dict(saved)
+        if saved is not None and not torch.isfinite(saved["image_proto"]).all():
+            raise ValueError("Invalid saved visual directions.")
         if session == 0 and saved is None:
             metric, weight = self._fit_relation_space(x, columns, centers, state["text_features"])
             anchors = state["final_feature_anchors"]
@@ -2990,6 +3014,7 @@ class Runner:
                 deployment["estimated_proto"] = estimate_visual_nodes(
                     means, state["support_count"], state["text_features"], states[0]["text_features"],
                     base["statistics"], base["base_metric"])
+            self._freeze_scoring_rows(states, deployment, x)
         # Statistical estimates live on CPU, while fresh prototypes may be on
         # CUDA. Validate the exact checkpoint snapshot before publishing it.
         snapshot = self._cpu_copy(deployment)
@@ -2997,9 +3022,38 @@ class Runner:
         state["deployment"] = snapshot
         print(f"=> [Visual-Readout][S{session}] mode={self._readout()} sources={len(x)} dim={x.size(1)}")
 
+    @torch.no_grad()
+    def _freeze_scoring_rows(self, states, deployment, features):
+        """Add rows in the common, fixed v7 metric. Historical rows never move."""
+        state = states[-1]
+        base = states[0]["deployment"] if len(states) > 1 else deployment
+        metric = base["base_metric"]
+        axis = base_visual_direction(base["image_proto"].to(features), metric)
+
+        def project(values):
+            return deployment_unit(metric_unit(values, metric), axis)
+
+        weight = base["visual_relation_weight"].to(features)
+        if len(states) == 1:
+            # Match v7 even when the task's class list is not sorted by global ID.
+            order = torch.as_tensor(state["class_ids"], device=features.device).argsort()
+            graph = semantic_relation_graph(state["text_features"].to(features)[order])
+            aligned = transfer_visual_prototypes(base["image_proto"].to(features)[order], graph, weight, metric)
+            deployment["score_centers"] = project(aligned)[order.argsort()]
+            return
+
+        old = [s["deployment"] for s in states[:-1]]
+        # Use every seen class in the graph, but write only the new rows.
+        # Previously calibrated centers must never be propagated again.
+        nodes = torch.cat([s.get("estimated_proto", s["image_proto"]).to(features)
+                           for s in old + [deployment]])
+        graph = semantic_relation_graph(torch.cat([s["text_features"].to(features) for s in states]))
+        start = len(nodes) - len(state["class_ids"])
+        aligned = transfer_visual_prototypes(nodes, graph, weight, metric, start=start)
+        deployment["score_centers"] = project(aligned)
+
     def _deployment_classifier(self, states):
-        # Leave the optimization and historical constraints in their original
-        # coordinates. A deployment bank is built once per frozen birth state.
+        # Build the deployment bank exactly once per frozen birth state.
         if self._readout() == "legacy":
             return self._semantic_relation_classifier(states)
         if "deployment" not in states[-1]:
@@ -3007,11 +3061,17 @@ class Runner:
             try:
                 self.model.eval()
                 torch.manual_seed(int(self.cfg.SEED))
-                self._fit_deployment(states)
+                saved = getattr(self, "_base_deployment_source", None) if len(states) == 1 else None
+                self._fit_deployment(states, saved=saved)
+                if saved is not None:
+                    self._base_deployment_source = None
             finally:
                 self._restore_rng_state(rng)
         deployed = [{**s, **s["deployment"]} for s in states]
         bank = self._semantic_relation_classifier(deployed)
+        if self._conditional_nodes():
+            ids = torch.cat([torch.as_tensor(s["class_ids"], device=self.device) for s in states])
+            bank["score_centers"] = torch.cat([s["score_centers"].to(self.device) for s in deployed])[ids.argsort()]
         bank["readout"] = self._readout()
         # Only the diagnostic code scores the original projected features.
         bank["reference"] = self._semantic_relation_classifier(states)
@@ -3138,7 +3198,7 @@ class Runner:
 
 
     def _global_incremental_logits(
-        self, images, labels, source_ids, bank, scale, expected_encoder_step=None,
+        self, images, labels, source_ids, bank, scale, expected_encoder_step=None, *, return_features=False,
     ):
         if expected_encoder_step is not None:
             observed_step = bank.get("encoder_step")
@@ -3175,7 +3235,8 @@ class Runner:
         logits = float(scale) * torch.einsum(
             "bd,cd->bc", metric_unit(features, metric), metric_unit(prototypes, metric),
         )
-        return logits, self._targets_to_columns(labels, {"class_ids": bank["global_ids"]})
+        targets = self._targets_to_columns(labels, {"class_ids": bank["global_ids"]})
+        return (logits, targets, features) if return_features else (logits, targets)
 
 
     def _base_pcdmoe_thresholds(self, support_loader, query_loader, fit_loader):
@@ -3943,6 +4004,8 @@ class Runner:
         ref_map = None
         support_batches = None
         relation_graph = None
+        aligned_text = None
+        semantic_weight = float(self._pcdmoe().BASE_SEMANTIC_CE_WEIGHT) if self._conditional_nodes() else 0.
         for layer_position, block_idx in enumerate(block_order):
             # Reused blocks do not change downstream inputs. Invalidate all
             # deeper decisions as soon as a new expert becomes active.
@@ -4172,6 +4235,10 @@ class Runner:
                         current_class_name, self.model_without_dp.template, int(class_index[0]))
                     text = torch.cat([state["text_features"].to(self.device) for state in old_states] + [prompt])
                     relation_graph = semantic_relation_graph(text)
+                    if semantic_weight:
+                        # Same row order as the global Support bank. Text provides
+                        # supervision only while fitting an RD-triggered expert.
+                        aligned_text = F.normalize(text.detach().float(), dim=-1)
 
             for epoch in range(epochs):
                 # Prototype-based classification requires a deterministic
@@ -4212,11 +4279,14 @@ class Runner:
                     self.model.eval()
 
                     optimizer.zero_grad(set_to_none=True)
-                    logits, targets = self._global_incremental_logits(
+                    logits, targets, visual_features = self._global_incremental_logits(
                         images, labels, source_ids, bank, scale,
-                        expected_encoder_step=optimizer_update_step,
+                        expected_encoder_step=optimizer_update_step, return_features=True,
                     )
                     ce_loss = F.cross_entropy(logits, targets)
+                    semantic_loss = ce_loss.new_zeros(())
+                    if aligned_text is not None:
+                        semantic_loss = F.cross_entropy(scale * (visual_features @ aligned_text.T), targets)
                     l2sp_loss = self._l2sp_anchor_loss(
                         adapter.experts[expert_id], l2sp_anchor
                     )
@@ -4268,7 +4338,7 @@ class Runner:
                         activation_loss = new_expert_activation_loss(
                             route_logits, expert_id, float(settings.ACTIVATION_TARGET_MASS))
                     total_loss = (
-                        ce_loss
+                        ce_loss + semantic_weight * semantic_loss
                         + activation_weight * activation_loss
                         + l2sp_weight * l2sp_loss
                         + feature_preservation_weight * feature_loss
@@ -4289,6 +4359,7 @@ class Runner:
                     count = int(labels.numel())
                     totals["activation"] = totals.get("activation", 0.0) + float(activation_loss.item()) * count
                     totals["ce"] += float(ce_loss.item()) * count
+                    totals["semantic"] = totals.get("semantic", 0.) + float(semantic_loss.item()) * count
                     totals["l2sp"] += float(l2sp_loss.item()) * count
                     totals["feature"] += float(feature_loss.item()) * count
                     totals["historical_ce"] += float(historical_ce_loss.item()) * count
@@ -4303,6 +4374,7 @@ class Runner:
                     )
                 denominator = float(totals["count"])
                 history["ce_loss"].append(totals["ce"] / denominator)
+                history.setdefault("semantic_ce_loss", []).append(totals["semantic"] / denominator)
                 history["l2sp_loss"].append(totals["l2sp"] / denominator)
                 history["feature_space_loss"].append(totals["feature"] / denominator)
                 history["historical_ce_loss"].append(totals["historical_ce"] / denominator)
@@ -4310,7 +4382,7 @@ class Runner:
                 history["layer_feature_preservation_loss"].append(totals["layer_feature"] / denominator)
                 history.setdefault("activation_loss", []).append(totals["activation"] / denominator)
                 history["loss"].append(
-                    totals["ce"] / denominator + activation_weight * totals["activation"] / denominator
+                    (totals["ce"] + semantic_weight * totals["semantic"]) / denominator + activation_weight * totals["activation"] / denominator
                     + l2sp_weight * totals["l2sp"] / denominator
                     + feature_preservation_weight * totals["feature"] / denominator
                     + historical_ce_weight * totals["historical_ce"] / denominator
@@ -4322,7 +4394,7 @@ class Runner:
                 history["prototype_encoder_steps_per_epoch"].append(epoch_encoder_steps)
                 print(
                     f"=> [Sequential-Expert][B{block_idx}][{epoch + 1}/{epochs}] "
-                    f"ce={history['ce_loss'][-1]:.5f} "
+                    f"ce={history['ce_loss'][-1]:.5f} semantic_ce={history['semantic_ce_loss'][-1]:.5f} "
                     f"l2sp={history['l2sp_loss'][-1]:.6f} "
                     f"feature={history['feature_space_loss'][-1]:.6f} "
                     f"historical_ce={history['historical_ce_loss'][-1]:.6f} "
@@ -4645,7 +4717,7 @@ class Runner:
         """Print complete diagnostics only. Never use evaluation labels to choose a readout."""
         if not diagnostics:
             return
-        for label in ("v5", "v6", "before_direction", "v7", "conditional", "v8"):
+        for label in ("v5", "v6", "before_direction", "v7", "conditional", "v8", "v9"):
             key = f"{label}_acc"
             if all(key in row for row in diagnostics):
                 curve = [row[key] for row in diagnostics]
@@ -4660,7 +4732,8 @@ class Runner:
         sizes = np.asarray(last["task_sizes"])
         if not sizes[1:].sum():
             return
-        for label, key in (("v7", "v7_task_acc"), ("v8", "final_task_acc")):
+        for label, key in (("v7", "v7_task_acc"), ("v8", "v8_task_acc" if "v8_task_acc" in last
+                                                     else "final_task_acc"), ("v9", "final_task_acc")):
             if not all(f"{label}_acc" in row for row in diagnostics):
                 continue
             base = last[key][0]
@@ -4736,7 +4809,8 @@ class Runner:
 
     def run(self):
         if getattr(self, "_rescore_base", False):
-            # Evaluation can consume loader seeds. Keep v5's exact training stream.
+            # Evaluation can consume loader seeds. Preserve the saved training stream.
+            source_acc = self.acc_list[0]
             rng = self._rng_state()
             modes = [(m, m.training) for m in self.model.modules()]
             try:
@@ -4745,6 +4819,9 @@ class Runner:
                 self._restore_rng_state(rng)
                 for module, mode in modes:
                     module.training = mode
+            if self._conditional_nodes():
+                print(f"=> [Base-Check] saved={source_acc:.2f} rescored={acc['mean_acc']:.2f} "
+                      f"delta_pp={acc['mean_acc']-source_acc:+.2f}")
             self.acc_list, self.task_acc_list = [], []
             self._record_accuracy(0, acc)
             if self.session_diagnostics:
@@ -4970,7 +5047,8 @@ class Runner:
         readout_direction = state_dict.get("base_direction") if reference is not None else None
         v7_centers = state_dict.get("diagnostic_v7_centers")
         conditional = prototypes if v7_centers is not None else None
-        conditional_scores, final_scores = [], []
+        score_centers = state_dict.get("score_centers")
+        conditional_scores, final_scores, anchored_scores = [], [], []
         if conditional is not None:
             if readout_direction is None:
                 raise ValueError("Conditional prototypes require the unified multiscale bank.")
@@ -5023,7 +5101,10 @@ class Runner:
                 conditional_scores.append(100.0 * features @ conditional.T)
                 final_scores.append(100.0 * deployment_unit(features, axis) @ final_bank.T)
             if readout_direction is not None:
-                readout_scores.append(100.0 * deployment_unit(features, readout_direction) @ readout_bank.T)
+                shared_features = deployment_unit(features, readout_direction)
+                readout_scores.append(100.0 * shared_features @ readout_bank.T)
+                if score_centers is not None:
+                    anchored_scores.append(100.0 * shared_features @ score_centers.T)
             projected = features
             if reference is not None:
                 projected = metric_unit(original, ref_metric)
@@ -5042,7 +5123,8 @@ class Runner:
         logits = v6_logits if use_v6 else shot_logits
         if readout_scores:
             v7_logits = torch.cat(readout_scores)
-            logits = torch.cat(final_scores) if conditional is not None else v7_logits
+            v8_logits = torch.cat(final_scores) if conditional is not None else v7_logits
+            logits = torch.cat(anchored_scores) if anchored_scores else v8_logits
         targets = torch.cat(all_targets, dim=0)
         result = self.evaluator.calc_accuracy(logits, targets, task_id, class_ids=class_ids)
         if raw_centers is not None:
@@ -5098,19 +5180,25 @@ class Runner:
                         previous = class_ids[v7_logits.argmax(1)].eq(targets)
                         unscaled = self.evaluator.calc_accuracy(
                             torch.cat(conditional_scores), targets, task_id, class_ids=class_ids)
+                        v8 = self.evaluator.calc_accuracy(v8_logits, targets, task_id, class_ids=class_ids)
+                        if anchored_scores:
+                            comparison.update(v9_acc=float(result["mean_acc"]),
+                                              v9_delta_vs_v7_pp=round(float(result["mean_acc"] - v7["mean_acc"]), 2),
+                                              v9_delta_vs_v8_pp=round(float(result["mean_acc"] - v8["mean_acc"]), 2))
                         comparison.update(
                             conditional_acc=float(unscaled["mean_acc"]),
                             conditional_delta_pp=round(float(unscaled["mean_acc"] - shot["mean_acc"]), 2),
-                            axis_delta_pp=round(float(result["mean_acc"] - unscaled["mean_acc"]), 2),
-                            v8_acc=float(result["mean_acc"]), task_sizes=masks.sum(1).tolist(),
-                            v8_delta_vs_v7_pp=round(float(result["mean_acc"] - v7["mean_acc"]), 2),
-                            v8_delta_vs_before_direction_pp=round(float(result["mean_acc"] - shot["mean_acc"]), 2),
+                            axis_delta_pp=round(float(v8["mean_acc"] - unscaled["mean_acc"]), 2),
+                            v8_acc=float(v8["mean_acc"]), v8_task_acc=[float(v) for v in v8["task_acc"]],
+                            task_sizes=masks.sum(1).tolist(),
+                            v8_delta_vs_v7_pp=round(float(v8["mean_acc"] - v7["mean_acc"]), 2),
+                            v8_delta_vs_before_direction_pp=round(float(v8["mean_acc"] - shot["mean_acc"]), 2),
                             gained_vs_v7_by_task=(masks & correct & ~previous).sum(1).tolist(),
                             lost_vs_v7_by_task=(masks & ~correct & previous).sum(1).tolist(),
                         )
                 gains = (masks & (change > 0)).sum(1)
                 losses = (masks & (change < 0)).sum(1)
-                readout_label = "v8" if conditional is not None else "v7"
+                readout_label = "v9" if anchored_scores else "v8" if conditional is not None else "v7"
                 comparison.update(
                     v5_acc=float(v5["mean_acc"]), v5_task_acc=[float(v) for v in v5["task_acc"]],
                     v6_acc=float(v6["mean_acc"]), v6_task_acc=[float(v) for v in v6["task_acc"]],
@@ -5134,7 +5222,14 @@ class Runner:
             old_predictions = class_ids[~novel_columns][logits[:, ~novel_columns].argmax(dim=1)]
             old_right = old_predictions.eq(targets)
             predicted_novel = torch.isin(predictions, novel_ids)
+            base_ids = torch.as_tensor(self.data_manager.class_index_in_task[0], device=self.device)
+            base_rows, base_cols = torch.isin(targets, base_ids), torch.isin(class_ids, base_ids)
+            base_only = class_ids[base_cols][logits[base_rows][:, base_cols].argmax(1)]
             competition = {
+                "base_only_acc": round(100. * float(base_only.eq(targets[base_rows]).float().mean()), 2),
+                "base_to_incremental": int((base_rows & ~torch.isin(predictions, base_ids)).sum()),
+                "new_to_base": int((novel_rows & torch.isin(predictions, base_ids)).sum()),
+                "new_to_prior_incremental": int((novel_rows & ~predicted_novel & ~torch.isin(predictions, base_ids)).sum()),
                 "novel_count": int(novel_rows.sum()),
                 "novel_correct": int((novel_rows & predictions.eq(targets)).sum()),
                 "novel_internal_correct": int((novel_rows & novel_predictions.eq(targets)).sum()),
