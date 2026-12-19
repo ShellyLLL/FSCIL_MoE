@@ -1,0 +1,7 @@
+_BASE_: pcdmoe.yaml
+DATASET:
+  SUPPORT_MANIFEST_PATH: checkpoints/pcdmoe_miniimagenet_5shot/support_seed1.json
+TRAINER:
+  BiMC:
+    CHECKPOINT:
+      DIR: checkpoints/pcmoe_miniimagenet_multiscale

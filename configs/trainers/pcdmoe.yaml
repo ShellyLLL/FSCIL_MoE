@@ -1,0 +1,41 @@
+# Shared PC-MoE profile. Omitted optimizer, RD and loss defaults live in main.extend_cfg.
+SEED: 1
+DEVICE:
+  DEVICE_NAME: cuda
+  GPU_ID: "0;"
+DATALOADER:
+  NUM_WORKERS: 0
+  TRAIN:
+    BATCH_SIZE_BASE: 64
+    BATCH_SIZE_INC: 10
+  TEST:
+    BATCH_SIZE: 100
+MODEL:
+  BACKBONE:
+    NAME: ViT-B/16
+TRAINER:
+  BiMC:
+    PREC: amp
+    VISUAL_MOE:
+      ENABLE: true
+      INCREMENTAL_DROPOUT: 0.0
+      INCREMENTAL_GATE_BIAS_INIT: -2.0
+      FEATURE_SPACE_HARD_ADMISSION: true
+      BILEVEL_CALIBRATION: false
+    PCDMOE:
+      BASE_VISUAL_GEOMETRY_WEIGHT: 1.0
+      ROBUST_RD: true
+      RD_RESPONSIBILITY_TEMPERATURE: 0.5
+      META_EPISODES: 64
+      META_INNER_STEPS: 3
+      BIRTH_ANCHORS: true
+      BASE_BANK_REFINEMENT: true
+      SEMANTIC_RELATION_TRANSFER: true
+      SHOT_AWARE_PROTOTYPES: true
+      # Two orientations at each of two scales. One vote per original image.
+      PROTOTYPE_VIEWS: 2
+      VISUAL_READOUT: multiscale
+    INCREMENTAL:
+      HISTORICAL_CE_WEIGHT: 1.0
+    CHECKPOINT:
+      DIR: checkpoints/pcmoe_relation_v7

@@ -1,0 +1,7 @@
+_BASE_: pcdmoe.yaml
+DATASET:
+  SUPPORT_MANIFEST_PATH: checkpoints/pcdmoe_cifar100_5shot/support_seed1.json
+TRAINER:
+  BiMC:
+    CHECKPOINT:
+      DIR: checkpoints/pcmoe_cifar100_multiscale

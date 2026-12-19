@@ -1,6 +1,29 @@
+import argparse
+from contextlib import redirect_stdout
+from datetime import datetime
+from pathlib import Path
+import sys
+import traceback
+
 from yacs.config import CfgNode as CN
 from utils.util import set_gpu, set_seed
-import argparse
+
+
+class TrainingLog:
+    """Mirror training output to the terminal and a line-buffered log."""
+
+    def __init__(self, terminal, log):
+        self.terminal = terminal
+        self.log = log
+
+    def write(self, message):
+        self.log.write(message)
+        return self.terminal.write(message)
+
+    def flush(self):
+        self.log.flush()
+        self.terminal.flush()
+
 
 def print_args(cfg):
     print("************")
@@ -13,7 +36,6 @@ def extend_cfg(cfg):
     cfg.DEVICE = CN()
     cfg.DEVICE.DEVICE_NAME = ''
     cfg.DEVICE.GPU_ID = ''
-    cfg.METHOD = ''
     cfg.SEED = -1
 
     cfg.DATASET = CN()
@@ -49,11 +71,6 @@ def extend_cfg(cfg):
     cfg.TRAINER = CN()
     cfg.TRAINER.BiMC = CN()
     cfg.TRAINER.BiMC.PREC = ''
-    cfg.TRAINER.BiMC.VISION_CALIBRATION = False
-    cfg.TRAINER.BiMC.LAMBDA_I = -1.0
-    cfg.TRAINER.BiMC.TAU = -1
-    cfg.TRAINER.BiMC.TEXT_CALIBRATION = False
-    cfg.TRAINER.BiMC.LAMBDA_T = -1.0
 
     cfg.TRAINER.BiMC.FREEZE_TEXT_ENCODER = True
     cfg.TRAINER.BiMC.FREEZE_VISUAL_BACKBONE = True
@@ -64,25 +81,102 @@ def extend_cfg(cfg):
     cfg.TRAINER.BiMC.VISUAL_MOE.NUM_BASE_EXPERTS = 4
     cfg.TRAINER.BiMC.VISUAL_MOE.BASE_REDUCTION = 4
     cfg.TRAINER.BiMC.VISUAL_MOE.BASE_SCALE_INIT = 0.5
-    cfg.TRAINER.BiMC.VISUAL_MOE.INCREMENTAL_REDUCTION = 8
     cfg.TRAINER.BiMC.VISUAL_MOE.DESCRIPTOR_DIM = 64
     cfg.TRAINER.BiMC.VISUAL_MOE.DESCRIPTOR_EPS = 1.0e-4
-    cfg.TRAINER.BiMC.VISUAL_MOE.EXPANSION_Z_THRESHOLD = 1.0
+    cfg.TRAINER.BiMC.VISUAL_MOE.DESCRIPTOR_BUFFER_SIZE = 500
+    cfg.TRAINER.BiMC.VISUAL_MOE.DESCRIPTOR_RESIDUAL_RANK = 16
+    cfg.TRAINER.BiMC.VISUAL_MOE.DESCRIPTOR_DENOISE_SCALE = 0.05
+    cfg.TRAINER.BiMC.VISUAL_MOE.DESCRIPTOR_RESIDUAL_WEIGHT = 1.0e-3
+    cfg.TRAINER.BiMC.VISUAL_MOE.INCREMENTAL_DROPOUT = 0.1
+    cfg.TRAINER.BiMC.VISUAL_MOE.SEMANTIC_TEMPERATURE = 0.07
+    cfg.TRAINER.BiMC.VISUAL_MOE.SEMANTIC_RETRIEVAL_TOP_K = 5
+    cfg.TRAINER.BiMC.VISUAL_MOE.NOVEL_DEPLOYMENT_PRIOR_WEIGHT = -1.0
+    cfg.TRAINER.BiMC.VISUAL_MOE.BILEVEL_CALIBRATION = True
+    cfg.TRAINER.BiMC.VISUAL_MOE.BILEVEL_VISUAL_WEIGHT = 0.1
+    cfg.TRAINER.BiMC.VISUAL_MOE.BILEVEL_TEXT_WEIGHT = 0.5
+    cfg.TRAINER.BiMC.VISUAL_MOE.BILEVEL_SIMILARITY_SCALE = 16.0
+    cfg.TRAINER.BiMC.VISUAL_MOE.SEMANTIC_CALIBRATION_MAX_ALPHA = 0.5
+    cfg.TRAINER.BiMC.VISUAL_MOE.SEMANTIC_CALIBRATION_SUPPORT_SHOT = 5
+    cfg.TRAINER.BiMC.VISUAL_MOE.SEMANTIC_CALIBRATION_QUERY_SHOT = 5
+    cfg.TRAINER.BiMC.VISUAL_MOE.INCREMENTAL_GATE_BIAS_INIT = -4.0
+    # Final-embedding feature-space acceptance and fixed-anchor protocol.
+    cfg.TRAINER.BiMC.VISUAL_MOE.FEATURE_SPACE_MIN_COSINE = 0.98
+    cfg.TRAINER.BiMC.VISUAL_MOE.FEATURE_SPACE_HARD_ADMISSION = False
+    cfg.TRAINER.BiMC.VISUAL_MOE.FEATURE_SPACE_MAX_ACCURACY_DROP = 0.0
+    cfg.TRAINER.BiMC.VISUAL_MOE.FEATURE_SPACE_ANCHORS_PER_CLASS = 2
+    cfg.TRAINER.BiMC.VISUAL_MOE.FEATURE_SPACE_ANCHOR_BATCH_SIZE = 16
 
     cfg.TRAINER.BiMC.INCREMENTAL = CN()
     cfg.TRAINER.BiMC.INCREMENTAL.EPOCHS = 6
-    cfg.TRAINER.BiMC.INCREMENTAL.LOGIT_SCALE = 25.0
+    cfg.TRAINER.BiMC.INCREMENTAL.LOGIT_SCALE = 100.0
+    # New experts optimize current-class CE, migration L2-SP, and historical
+    # final-feature replay; RD fitting remains a separate reconstruction stage.
+    cfg.TRAINER.BiMC.INCREMENTAL.L2SP_WEIGHT = 1.0e-4
+    cfg.TRAINER.BiMC.INCREMENTAL.FEATURE_SPACE_PRESERVATION_WEIGHT = 1.0
+    cfg.TRAINER.BiMC.INCREMENTAL.ROUTING_PRESERVATION_WEIGHT = 1.0
+    cfg.TRAINER.BiMC.INCREMENTAL.LAYER_FEATURE_PRESERVATION_WEIGHT = 1.0
+    cfg.TRAINER.BiMC.INCREMENTAL.HISTORICAL_CE_WEIGHT = 0.0
+
+    cfg.TRAINER.BiMC.PCDMOE = CN()
+    cfg.TRAINER.BiMC.PCDMOE.ROBUST_RD = False
+    cfg.TRAINER.BiMC.PCDMOE.RD_QUANTILE = 0.95
+    cfg.TRAINER.BiMC.PCDMOE.ACTIVATION_WEIGHT = 0.05
+    cfg.TRAINER.BiMC.PCDMOE.ACTIVATION_TARGET_MASS = 0.1
+    cfg.TRAINER.BiMC.PCDMOE.META_EPISODES = 0
+    cfg.TRAINER.BiMC.PCDMOE.META_INNER_LR = 0.1
+    cfg.TRAINER.BiMC.PCDMOE.META_OUTER_LR = 0.0003
+    cfg.TRAINER.BiMC.PCDMOE.META_INNER_STEPS = 1
+    cfg.TRAINER.BiMC.PCDMOE.META_OLD_QUERY_WEIGHT = 1.0
+    cfg.TRAINER.BiMC.PCDMOE.RD_CALIBRATION_FOLDS = 0
+    cfg.TRAINER.BiMC.PCDMOE.RD_MAX_FALSE_TRIGGER_RATE = 0.1
+    cfg.TRAINER.BiMC.PCDMOE.BIRTH_ANCHORS = False
+    cfg.TRAINER.BiMC.PCDMOE.SEMANTIC_EPISODES = False
+    cfg.TRAINER.BiMC.PCDMOE.BASE_BANK_REFINEMENT = False
+    cfg.TRAINER.BiMC.PCDMOE.PURE_VISUAL_BANK = False
+    cfg.TRAINER.BiMC.PCDMOE.CLASS_HELDOUT_RECIPE = ''
+    cfg.TRAINER.BiMC.PCDMOE.PROTOTYPE_VIEWS = 1
+    cfg.TRAINER.BiMC.PCDMOE.BASE_TRANSFER_ENABLE = False
+    cfg.TRAINER.BiMC.PCDMOE.BASE_TRANSFER_TEXT_WEIGHT = 0.5
+    cfg.TRAINER.BiMC.PCDMOE.BASE_TRANSFER_KD_WEIGHT = 0.5
+    cfg.TRAINER.BiMC.PCDMOE.BASE_VISUAL_GEOMETRY_WEIGHT = 0.0
+    cfg.TRAINER.BiMC.PCDMOE.SEMANTIC_RELATION_TRANSFER = False
+    cfg.TRAINER.BiMC.PCDMOE.SHOT_AWARE_PROTOTYPES = False
+    cfg.TRAINER.BiMC.PCDMOE.BASE_DIRECTION_METRIC = False
+    cfg.TRAINER.BiMC.PCDMOE.VISUAL_READOUT = "legacy"
+    cfg.TRAINER.BiMC.PCDMOE.BASE_SEMANTIC_CE_WEIGHT = 0.5
+    cfg.TRAINER.BiMC.PCDMOE.RELATION_EPOCHS = 10
+    cfg.TRAINER.BiMC.PCDMOE.RELATION_LR = 1e-3
+    cfg.TRAINER.BiMC.PCDMOE.BASE_TRANSFER_ROUTING_WEIGHT = 0.1
+    cfg.TRAINER.BiMC.PCDMOE.BASE_TRANSFER_SCHEDULE_EPOCHS = 50
+    cfg.TRAINER.BiMC.PCDMOE.BASE_FINAL_REFIT_FULL_SUPPORT = False
+    cfg.TRAINER.BiMC.PCDMOE.BASE_SPECIALIZATION_EPOCHS = 0
+    cfg.TRAINER.BiMC.PCDMOE.BASE_SPECIALIZATION_LR = 3e-5
+    cfg.TRAINER.BiMC.PCDMOE.BASE_GROUP_ROUTING_WEIGHT = 0.1
+    cfg.TRAINER.BiMC.PCDMOE.RD_RESPONSIBILITY_TEMPERATURE = 1.0
+
+    cfg.TRAINER.BiMC.PERFORMANCE_ACCEPTANCE = CN()
+    cfg.TRAINER.BiMC.PERFORMANCE_ACCEPTANCE.ENABLE = False
+    cfg.TRAINER.BiMC.PERFORMANCE_ACCEPTANCE.CHECK_FINAL_PD = True
+    cfg.TRAINER.BiMC.PERFORMANCE_ACCEPTANCE.ALLOW_EQUAL = False
+    cfg.TRAINER.BiMC.PERFORMANCE_ACCEPTANCE.TASK_BASELINE = []
+    cfg.TRAINER.BiMC.PERFORMANCE_ACCEPTANCE.SESSION_BASELINE = []
+    cfg.TRAINER.BiMC.PERFORMANCE_ACCEPTANCE.MAX_FINAL_PD = 8.0
+    cfg.TRAINER.BiMC.PERFORMANCE_ACCEPTANCE.MIN_FINAL_AA = 0.0
 
     cfg.TRAINER.BiMC.CHECKPOINT = CN()
     cfg.TRAINER.BiMC.CHECKPOINT.ENABLE = True
     cfg.TRAINER.BiMC.CHECKPOINT.DIR = 'checkpoints/fscil_moe'
     cfg.TRAINER.BiMC.CHECKPOINT.RESUME = ''
+    cfg.TRAINER.BiMC.CHECKPOINT.NEXT_SESSION_LOSS_OVERRIDE = ''
+    cfg.TRAINER.BiMC.CHECKPOINT.BASE_INIT = ''
+    cfg.TRAINER.BiMC.CHECKPOINT.BASE_ADAPTER_INIT = ''
+    cfg.TRAINER.BiMC.CHECKPOINT.BASE_ADAPTER_REFIT = False
     cfg.TRAINER.BiMC.CHECKPOINT.SAVE_EVERY_SESSION = True
 
     cfg.TRAINER.BiMC.OPTIM = CN()
     cfg.TRAINER.BiMC.OPTIM.BASE_EPOCHS = 50
     cfg.TRAINER.BiMC.OPTIM.BASE_DESCRIPTOR_EPOCHS = 8
-    cfg.TRAINER.BiMC.OPTIM.INCREMENTAL_DESCRIPTOR_EPOCHS = 5
+    cfg.TRAINER.BiMC.OPTIM.INCREMENTAL_DESCRIPTOR_EPOCHS = 8
     cfg.TRAINER.BiMC.OPTIM.LR_BASE_MOE = 1e-4
     cfg.TRAINER.BiMC.OPTIM.LR_INCREMENTAL_EXPERT = 3e-4
     cfg.TRAINER.BiMC.OPTIM.LR_INCREMENTAL_ROUTER = 3e-4
@@ -93,17 +187,7 @@ def extend_cfg(cfg):
     cfg.TRAINER.BiMC.LOSS = CN()
     cfg.TRAINER.BiMC.LOSS.CE_WEIGHT = 1.0
     cfg.TRAINER.BiMC.LOSS.LB_WEIGHT = 0.01
-    cfg.TRAINER.BiMC.LOSS.KD_WEIGHT = 0.5
 
-    cfg.TRAINER.BiMC.PROTOTYPE_REFINEMENT = CN()
-    cfg.TRAINER.BiMC.PROTOTYPE_REFINEMENT.ENABLE = False
-    cfg.TRAINER.BiMC.PROTOTYPE_REFINEMENT.EPOCHS = 30
-    cfg.TRAINER.BiMC.PROTOTYPE_REFINEMENT.LR = 1.0e-2
-    cfg.TRAINER.BiMC.PROTOTYPE_REFINEMENT.OLD_PROTECT_WEIGHT = 1.0
-    cfg.TRAINER.BiMC.PROTOTYPE_REFINEMENT.ANCHOR_WEIGHT = 1.0
-    cfg.TRAINER.BiMC.PROTOTYPE_REFINEMENT.OLD_PROTECT_MARGIN = 0.70
-    cfg.TRAINER.BiMC.FUSED_CONFLICT_STRENGTH = 0.0
-    cfg.TRAINER.BiMC.FUSED_CONFLICT_MARGIN = 0.05
     cfg.TRAINER.BiMC.END_SESSION = -1
 
 def setup_cfg(dataset_cfg_file, method_cfg_file, opts=None):
@@ -112,9 +196,21 @@ def setup_cfg(dataset_cfg_file, method_cfg_file, opts=None):
     # YACS opens paths with the platform default encoding.  Trainer files carry
     # Chinese comments and are UTF-8, so explicitly load them to keep Windows
     # runs reproducible instead of depending on the active code page.
-    for cfg_file in (dataset_cfg_file, method_cfg_file):
-        with open(cfg_file, "r", encoding="utf-8") as file:
-            cfg.merge_from_other_cfg(CN.load_cfg(file))
+    def read_yaml(path):
+        with open(path, "r", encoding="utf-8") as file:
+            return CN.load_cfg(file)
+
+    cfg.merge_from_other_cfg(read_yaml(dataset_cfg_file))
+    trainer = read_yaml(method_cfg_file)
+    parent = trainer.pop("_BASE_", None)
+    if parent is not None:
+        if not isinstance(parent, str) or Path(parent).name != parent or not parent.endswith(".yaml"):
+            raise ValueError("_BASE_ must name a sibling YAML profile.")
+        common = read_yaml(Path(method_cfg_file).with_name(parent))
+        if "_BASE_" in common:
+            raise ValueError("Only one shared trainer profile is supported.")
+        cfg.merge_from_other_cfg(common)
+    cfg.merge_from_other_cfg(trainer)
     if opts:
         cfg.merge_from_list(opts)
     cfg.freeze()
@@ -125,10 +221,18 @@ def main():
     parser.add_argument('--data_cfg', type=str, required=True, help="Path to the data configuration file")
     parser.add_argument('--train_cfg', type=str, required=True, help="Path to the training configuration file")
     parser.add_argument('--resume', type=str, default='', help='Session checkpoint to resume from')
+    parser.add_argument('--replay_v5', metavar='DIR',
+                        help='Re-evaluate frozen v5 sessions from DIR, starting with --resume session_00.pth')
+    parser.add_argument('--score_v3', action='store_true',
+                        help='Compare visual centers on a frozen v3 --resume checkpoint without training')
     parser.add_argument('--support_manifest', type=str, default='', help='Optional fixed support manifest JSON')
     parser.add_argument('--end_session', type=int, default=-1, help='Stop after this FSCIL session')
     parser.add_argument('opts', nargs=argparse.REMAINDER, help='Additional KEY VALUE YACS overrides')
     args = parser.parse_args()
+    if args.score_v3 and (not args.resume or args.end_session >= 0):
+        parser.error("--score_v3 requires --resume and evaluates only its saved session")
+    if args.replay_v5 and (not args.resume or args.score_v3):
+        parser.error("--replay_v5 requires --resume session_00.pth and excludes --score_v3")
     overrides = list(args.opts)
     if args.resume:
         overrides += ['TRAINER.BiMC.CHECKPOINT.RESUME', args.resume]
@@ -137,13 +241,79 @@ def main():
     if args.end_session >= 0:
         overrides += ['TRAINER.BiMC.END_SESSION', str(args.end_session)]
     cfg = setup_cfg(args.data_cfg, args.train_cfg, overrides)
+    if not cfg.TRAINER.BiMC.CHECKPOINT.ENABLE:
+        run_training(cfg, score_v3=args.score_v3, replay_v5=args.replay_v5)
+        return
+    directory = Path(cfg.TRAINER.BiMC.CHECKPOINT.DIR)
+    directory.mkdir(parents=True, exist_ok=True)
+    log_path = directory / datetime.now().strftime("train_%Y%m%d_%H%M%S_%f.log")
+    with log_path.open("x", encoding="utf-8", buffering=1) as log, redirect_stdout(TrainingLog(sys.stdout, log)):
+        print(f"=> Log: {log_path.resolve()}")
+        print(f"=> Data: {Path(args.data_cfg).resolve()} Trainer: {Path(args.train_cfg).resolve()}")
+        print(f"=> DATASET.ROOT: {Path(cfg.DATASET.ROOT).resolve()}")
+        print_args(cfg)
+        try:
+            run_training(cfg, score_v3=args.score_v3, replay_v5=args.replay_v5)
+        except Exception:
+            traceback.print_exc(file=log)
+            raise
+
+
+def run_training(cfg, *, score_v3=False, replay_v5=None):
     set_seed(cfg.SEED)
     set_gpu(cfg.DEVICE.GPU_ID)
     
     from engine.engine import Runner
+    if replay_v5:
+        option = cfg.TRAINER.BiMC.PCDMOE
+        if not (option.SEMANTIC_RELATION_TRANSFER and option.SHOT_AWARE_PROTOTYPES
+                and cfg.TRAINER.BiMC.CHECKPOINT.RESUME):
+            raise ValueError("--replay_v5 requires a shot-aware configuration and a Base checkpoint.")
+        if option.VISUAL_READOUT == "legacy" and not option.BASE_DIRECTION_METRIC:
+            cfg = cfg.clone()
+            cfg.defrost()
+            cfg.TRAINER.BiMC.PCDMOE.BASE_DIRECTION_METRIC = True
+            cfg.freeze()
+        original = cfg.clone()
+        original.defrost()
+        original.TRAINER.BiMC.PCDMOE.BASE_DIRECTION_METRIC = False
+        original.TRAINER.BiMC.PCDMOE.VISUAL_READOUT = "legacy"
+        original.TRAINER.BiMC.CHECKPOINT.ENABLE = False
+        original.DATASET.SUPPORT_MANIFEST_AUTO_SAVE = False
+        original.freeze()
+        print(f"=> Read-only v5 replay from {Path(replay_v5).resolve()}")
+        return Runner(original).replay_v5(Path(replay_v5), cfg)
+    if score_v3:
+        if not (cfg.TRAINER.BiMC.PCDMOE.SEMANTIC_RELATION_TRANSFER
+                and cfg.TRAINER.BiMC.PCDMOE.SHOT_AWARE_PROTOTYPES):
+            raise ValueError("--score_v3 requires a shot-aware PC-MoE configuration.")
+        # Restore with the original training policy. The read-only comparison
+        # must never resume optimization or write a new session checkpoint.
+        original = cfg.clone()
+        original.defrost()
+        original.TRAINER.BiMC.PCDMOE.SHOT_AWARE_PROTOTYPES = False
+        original.TRAINER.BiMC.PCDMOE.BASE_DIRECTION_METRIC = False
+        original.TRAINER.BiMC.PCDMOE.VISUAL_READOUT = "legacy"
+        original.DATASET.SUPPORT_MANIFEST_AUTO_SAVE = False
+        original.freeze()
+        engine = Runner(original)
+        session = engine._resume_completed_session
+        if session < 1:
+            raise ValueError("--score_v3 requires an incremental v3 checkpoint.")
+        engine.model.eval()
+        engine.cfg = cfg.clone()
+        engine.cfg.defrost()
+        engine.cfg.TRAINER.BiMC.PCDMOE.BASE_DIRECTION_METRIC = False
+        engine.cfg.TRAINER.BiMC.PCDMOE.VISUAL_READOUT = "legacy"
+        engine.cfg.freeze()
+        bank = engine._semantic_relation_classifier(engine._resume_state_dict_list)
+        result = engine.inference_task_bilevel(session, bank)
+        print(f"=> [Frozen-v3][S{session}] saved={engine.acc_list[-1]:.2f} "
+              f"graph={result['relation_diagnostics']['graph_acc']:.2f} "
+              f"shot_aware={result['mean_acc']:.2f}")
+        return
     engine = Runner(cfg)
     engine.run()
 
 if __name__ == '__main__':
     main()
-
