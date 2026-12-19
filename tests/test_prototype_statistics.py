@@ -96,7 +96,7 @@ class ConditionalStatisticsTests(TestCase):
             self.assertFalse(t.PCDMOE.BASE_TRANSFER_ENABLE)
             self.assertEqual(t.OPTIM.LR_BASE_MOE, 1e-4)
             self.assertEqual(t.PCDMOE.BASE_SEMANTIC_CE_WEIGHT, .5)
-            self.assertTrue(t.CHECKPOINT.DIR.endswith("_v9"))
+            self.assertTrue(t.CHECKPOINT.DIR.endswith("_v10"))
         self.assertEqual(settings[0], settings[1])
         self.assertEqual(settings[1], settings[2])
         with patch("engine.engine.Runner") as ctor, patch("main.set_seed"), patch("main.set_gpu"):
@@ -161,3 +161,15 @@ class ConditionalStatisticsTests(TestCase):
         changed[:3].neg_()
         self.assertFalse(torch.allclose(
             new, transfer_visual_prototypes(changed, graph, w, self.metric, start=3)))
+
+    def test_v9_replay_uses_source_policy_without_writing_checkpoints(self):
+        cfg = setup_cfg("configs/datasets/cifar100.yaml", "configs/trainers/pcdmoe_cifar100.yaml")
+        with patch("engine.engine.Runner") as ctor, patch("main.set_seed"), patch("main.set_gpu"):
+            run_training(cfg, replay_v9="frozen")
+            saved = ctor.call_args.args[0]
+            self.assertTrue(saved.TRAINER.BiMC.PCDMOE.CONDITIONAL_PROTOTYPES)
+            self.assertFalse(saved.TRAINER.BiMC.CHECKPOINT.ENABLE)
+            self.assertFalse(saved.DATASET.SUPPORT_MANIFEST_AUTO_SAVE)
+            self.assertTrue(ctor.call_args.kwargs["replay_v9"])
+            ctor.return_value.replay_checkpoints.assert_called_once_with(Path("frozen"), cfg, source_version=9)
+            ctor.return_value.run.assert_not_called()

@@ -370,7 +370,20 @@ def transfer_visual_prototypes(visual, graph, weight, metric=None, *, start=0):
     # The common component dominates a dense cosine graph of fine-grained
     # classes. Propagate only between-class variation through the graph.
     message = graph[start:] @ (nodes - nodes.mean(dim=0, keepdim=True))
-    nodes = nodes[start:]
+    return _bounded_relation(nodes[start:], message, weight, metric)
+
+
+def replaced_graph_rows(visual, graph, weight, metric, rows, replacements):
+    """Row i of each independently modified graph, including its changed mean."""
+    nodes = F.normalize(visual.float(), dim=-1)
+    new = F.normalize(replacements.float(), dim=-1)
+    message = graph[rows] @ (nodes - nodes.mean(0))
+    coefficient = graph[rows, rows] - graph[rows].mean(1)
+    message = message + coefficient[:, None] * (new - nodes[rows])
+    return _bounded_relation(new, message, weight, metric)
+
+
+def _bounded_relation(nodes, message, weight, metric):
     delta = F.normalize(message, dim=-1, eps=1e-6) @ weight
     # At W=0 the map is the identity. Limit the displacement of every unit
     # prototype, including unseen classes, to 0.1 (at most 5.74 degrees).

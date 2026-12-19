@@ -141,7 +141,8 @@ class ReadoutTests(TestCase):
         r._fit_deployment([base], saved=saved)
         r._validate_deployment(base, 0)
         inc = dict(class_ids=torch.tensor([4]), text_features=torch.eye(4)[2:3],
-                   image_proto=torch.eye(4)[2:3], support_count=torch.tensor([2]))
+                   image_proto=torch.eye(4)[2:3], support_count=torch.tensor([2]),
+                   final_feature_anchors=dict(labels=torch.tensor([4, 4]), source_ids=torch.tensor([6, 7])))
         r.data_manager.get_dataloader.return_value = [
             dict(image=torch.rand(2, 4), label=torch.tensor([4, 4]), source_id=torch.tensor([6, 7]))]
         full = r._deployment_classifier([base, inc])
@@ -162,7 +163,8 @@ class ReadoutTests(TestCase):
         torch.testing.assert_close(base["deployment"]["image_proto"][0], expected)
         original = base["deployment"]["image_proto"].clone()
         inc = dict(class_ids=torch.tensor([4]), text_features=torch.eye(4)[2:3],
-                   image_proto=torch.eye(4)[2:3], support_count=torch.tensor([2]))
+                   image_proto=torch.eye(4)[2:3], support_count=torch.tensor([2]),
+                   final_feature_anchors=dict(labels=torch.tensor([4, 4]), source_ids=torch.tensor([6, 7])))
         runner.data_manager.get_dataloader.return_value = [
             dict(image=torch.rand(2, 4), label=torch.tensor([4, 4]), source_id=torch.tensor([6, 7]))]
         bank = runner._deployment_classifier([base, inc])
@@ -293,3 +295,100 @@ class ReadoutTests(TestCase):
         states[-1]["deployment"]["score_centers"].zero_()
         with self.assertRaisesRegex(ValueError, "scoring centers"):
             r._validate_deployment(states[-1], 2)
+
+    def test_metric_leaves_base_order_and_handles_dependent_rows(self):
+        from models.prototype_statistics import base_span, competition_unit, fit_competition_scale
+        rows = torch.eye(5)[:3]
+        base = torch.cat([rows[:2], rows[:1]])
+        q = base_span(base).float()
+        self.assertEqual(q.shape, (5, 2))
+        x = F.normalize(torch.randn(30, 5, generator=torch.Generator().manual_seed(8)))
+        self.assertIs(competition_unit(x, None, 1.), x)
+        for scale in (.4, 2.5):
+            transformed = competition_unit(x, q, scale)
+            torch.testing.assert_close(competition_unit(base, q, scale), base)
+            self.assertTrue(torch.equal((x @ base.T).argmax(1), (transformed @ base.T).argmax(1)))
+        y = torch.arange(3)
+        self.assertEqual(fit_competition_scale(rows, 2, rows[:2], y[:2], rows[:2], 100.), 1.)
+        # Source-excluded novel features share Base components. The learned
+        # metric can correct this confusion with a single global transform.
+        x = rows.clone()
+        x[2] = F.normalize(torch.tensor([1., 0., .7, 0., 0.]), dim=0)
+        with torch.no_grad():
+            scale = fit_competition_scale(rows, 2, x, y, rows, 100.)
+        self.assertGreater(scale, 1.)
+        self.assertEqual(int((competition_unit(x, q, scale) @ rows.T)[2].argmax()), 2)
+        dup = torch.tensor([0, 0, 2, 1])
+        self.assertAlmostEqual(fit_competition_scale(rows, 2, x[dup], y[dup], rows[dup], 100.), scale)
+
+    def test_excluded_graph_rows_match_independent_recomputation(self):
+        from models.pcdmoe import replaced_graph_rows, semantic_relation_graph
+        rng = torch.Generator().manual_seed(27)
+        nodes = torch.randn(7, 8, generator=rng)
+        graph = semantic_relation_graph(torch.randn(7, 8, generator=rng))
+        metric = dict(matrix=torch.randn(8, 8, generator=rng))
+        weight = torch.randn(8, 8, generator=rng)
+        rows = torch.tensor([6, 6, 1, 2])
+        excluded = torch.randn(4, 8, generator=rng)
+        expected = []
+        for row, replacement in zip(rows, excluded):
+            modified = nodes.clone()
+            modified[row] = replacement
+            expected.append(transfer_visual_prototypes(modified, graph, weight, metric)[row])
+        got = replaced_graph_rows(nodes, graph, weight, metric, rows, excluded)
+        torch.testing.assert_close(got, torch.stack(expected))
+
+    def test_v9_replay_preserves_original_rows_and_rebuilds_only_incremental_anchors(self):
+        import copy
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from utils.evaluator import AccuracyEvaluator
+
+        r = self.runner
+        groups = [[9, 2], [4]]
+        r.data_manager.class_index_in_task = groups
+        r.data_manager.num_tasks = 2
+        r.evaluator = AccuracyEvaluator(groups)
+        r._deployment_classifier([self.base])
+        batch = dict(image=torch.eye(4)[2:], label=torch.tensor([4, 4]), source_id=torch.tensor([6, 7]))
+        inc = dict(class_ids=torch.tensor([4]), text_features=torch.eye(4)[2:3],
+                   image_proto=torch.eye(4)[2:3], support_count=torch.tensor([2]),
+                   final_feature_anchors=dict(labels=batch["label"], source_ids=batch["source_id"]))
+        r.data_manager.get_dataloader.return_value = [batch]
+        bank = r._deployment_classifier([self.base, inc])
+        training = inc["deployment"].pop("competition")
+        r._reading_v9 = True
+        r._validate_deployment(inc, 1)
+        cfg = r.cfg.clone()
+        r.cfg = cfg.clone()
+        r.cfg.defrost()
+        r.cfg.TRAINER.BiMC.CHECKPOINT.ENABLE = False
+        r.cfg.freeze()
+        r._resume_completed_session = 0
+        r._resume_state_dict_list = [copy.deepcopy(self.base)]
+        r.acc_list = [50.]
+        test = {key: torch.cat((self.data[key], batch[key])) for key in ("image", "label")}
+
+        def load():
+            self.assertTrue(r._reading_v9)
+            r._resume_completed_session = 1
+            r._resume_state_dict_list = copy.deepcopy([self.base, inc])
+            r.acc_list = [50., 50.]
+
+        r._load_resume_checkpoint_if_requested = load
+        r.data_manager.get_dataloader.side_effect = lambda i, source, **kw: [
+            batch if source == "train" else (test if i else self.data)]
+        with TemporaryDirectory() as root, patch.object(r, "_fit_relation_space", side_effect=AssertionError):
+            (Path(root) / "session_01.pth").touch()
+            scores = r.replay_checkpoints(Path(root), cfg, source_version=9)
+        self.assertEqual(len(scores), 2)
+        restored = r._resume_state_dict_list[-1]
+        self.assertNotIn("competition", inc["deployment"])
+        self.assertAlmostEqual(training["scale"], restored["deployment"]["competition"]["scale"])
+        torch.testing.assert_close(training["positive"], restored["deployment"]["competition"]["positive"])
+        self.assertTrue(torch.equal(bank["score_centers"], r._deployment_classifier(
+            r._resume_state_dict_list)["score_centers"]))
+        r._reading_v9 = False
+        restored["deployment"]["competition"]["scale"] = float("nan")
+        with self.assertRaisesRegex(ValueError, "competition"):
+            r._validate_deployment(restored, 1)

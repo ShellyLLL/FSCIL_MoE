@@ -4,4 +4,4 @@ DATASET:
 TRAINER:
   BiMC:
     CHECKPOINT:
-      DIR: checkpoints/pcmoe_miniimagenet_relation_v9
+      DIR: checkpoints/pcmoe_miniimagenet_relation_v10

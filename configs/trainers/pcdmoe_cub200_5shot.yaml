@@ -8,7 +8,7 @@ DATASET:
 TRAINER:
   BiMC:
     CHECKPOINT:
-      DIR: checkpoints/pcmoe_cub200_relation_v9
+      DIR: checkpoints/pcmoe_cub200_relation_v10
     PERFORMANCE_ACCEPTANCE:
       ENABLE: true
       ALLOW_EQUAL: true
