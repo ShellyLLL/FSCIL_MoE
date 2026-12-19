@@ -1,6 +1,6 @@
 """Deployment-only PC-MoE readout, paired scoring and birth-state isolation."""
 from types import SimpleNamespace
-from unittest import TestCase
+from unittest import TestCase, skipUnless
 from unittest.mock import Mock, patch
 
 import torch
@@ -103,6 +103,51 @@ class ReadoutTests(TestCase):
                          base_metric=dict(matrix=torch.eye(4), center=torch.zeros(4)),
                          final_feature_anchors=dict(labels=self.data["label"][:4], source_ids=torch.arange(4),
                                                     final_features=self.data["image"][:4]))
+
+    def test_validate_exact_cpu_snapshot_before_publishing(self):
+        r = self.runner
+        with patch.object(r, "_validate_deployment", wraps=r._validate_deployment) as validate:
+            r._fit_deployment([self.base])
+        checked = validate.call_args.args[0]["deployment"]
+        self.assertIs(checked, self.base["deployment"])
+        for tensor in (checked["image_proto"], checked["statistics"]["means"],
+                       checked["base_metric"]["matrix"], checked["final_feature_anchors"]["labels"]):
+            self.assertEqual(tensor.device.type, "cpu")
+        with patch.object(r, "_validate_deployment", side_effect=ValueError("bad snapshot")):
+            with self.assertRaisesRegex(ValueError, "bad snapshot"):
+                r._fit_deployment([self.base])
+        self.assertIs(self.base["deployment"], checked)
+
+    def test_cross_dtype_statistics_still_detect_wrong_centers(self):
+        self.runner._fit_deployment([self.base])
+        bank = self.base["deployment"]
+        bank["image_proto"] = bank["image_proto"].double()
+        self.runner._validate_deployment(self.base, 0)
+        bank["image_proto"][0].neg_()
+        with self.assertRaisesRegex(ValueError, "conditional prototype statistics"):
+            self.runner._validate_deployment(self.base, 0)
+
+    @skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_cuda_base_incremental_and_replay(self):
+        r = self.runner
+        r.device = torch.device("cuda")
+        r.parse_batch = lambda batch: (batch["image"].to(r.device), batch["label"].to(r.device))
+        base = self.base
+        bank = r._deployment_classifier([base])
+        self.assertTrue(bank["image_proto"].is_cuda)
+        self.assertFalse(base["deployment"]["statistics"]["means"].is_cuda)
+        saved = dict(base["deployment"])
+        del saved["statistics"], saved["axis_strength"]
+        r._fit_deployment([base], saved=saved)
+        r._validate_deployment(base, 0)
+        inc = dict(class_ids=torch.tensor([4]), text_features=torch.eye(4)[2:3],
+                   image_proto=torch.eye(4)[2:3], support_count=torch.tensor([2]))
+        r.data_manager.get_dataloader.return_value = [
+            dict(image=torch.rand(2, 4), label=torch.tensor([4, 4]), source_id=torch.tensor([6, 7]))]
+        full = r._deployment_classifier([base, inc])
+        self.assertTrue(full["image_proto"].is_cuda)
+        self.assertFalse(inc["deployment"]["estimated_proto"].is_cuda)
+        r._validate_deployment(inc, 1)
 
     def test_once_per_birth_and_no_effect_on_optimizer_rng_or_raw_centers(self):
         runner, base = self.runner, self.base

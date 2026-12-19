@@ -2908,7 +2908,8 @@ class Runner:
             if (not isinstance(bank["axis_strength"], float) or not 0 <= bank["axis_strength"] <= 1
                     or not isinstance(stats, dict) or set(stats) != {"means", "within", "between"}
                     or not valid(stats["means"], bank["image_proto"].shape)
-                    or not torch.allclose(F.normalize(stats["means"], dim=1), bank["image_proto"], atol=1e-5)
+                    or not torch.allclose(F.normalize(stats["means"], dim=1),
+                                          bank["image_proto"].to(stats["means"]), atol=1e-5)
                     or any(not valid(stats[k], (dim, dim))
                            or not torch.allclose(stats[k], stats[k].T, atol=1e-6)
                            for k in ("within", "between"))):
@@ -2989,8 +2990,11 @@ class Runner:
                 deployment["estimated_proto"] = estimate_visual_nodes(
                     means, state["support_count"], state["text_features"], states[0]["text_features"],
                     base["statistics"], base["base_metric"])
-        self._validate_deployment({**state, "deployment": deployment}, session)
-        state["deployment"] = self._cpu_copy(deployment)
+        # Statistical estimates live on CPU, while fresh prototypes may be on
+        # CUDA. Validate the exact checkpoint snapshot before publishing it.
+        snapshot = self._cpu_copy(deployment)
+        self._validate_deployment({**state, "deployment": snapshot}, session)
+        state["deployment"] = snapshot
         print(f"=> [Visual-Readout][S{session}] mode={self._readout()} sources={len(x)} dim={x.size(1)}")
 
     def _deployment_classifier(self, states):
