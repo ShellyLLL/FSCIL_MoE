@@ -8,17 +8,7 @@ DATASET:
 TRAINER:
   BiMC:
     CHECKPOINT:
-      DIR: checkpoints/pcmoe_cub200_relation_v7
-    VISUAL_MOE:
-      # Retained for the existing CUB checkpoint policy.
-      SEMANTIC_TEMPERATURE: 0.15
-    PCDMOE:
-      BASE_TRANSFER_ENABLE: true
-    OPTIM:
-      LR_BASE_MOE: 3.0e-05
-    INCREMENTAL:
-      ROUTING_PRESERVATION_WEIGHT: 2.0
-      LAYER_FEATURE_PRESERVATION_WEIGHT: 8.0
+      DIR: checkpoints/pcmoe_cub200_relation_v8
     PERFORMANCE_ACCEPTANCE:
       ENABLE: true
       ALLOW_EQUAL: true

@@ -25,7 +25,7 @@ class DatasetConfigTests(unittest.TestCase):
                 self.assertEqual(options.PCDMOE.META_EPISODES, 64)
                 self.assertEqual(options.PCDMOE.PROTOTYPE_VIEWS, 2)
                 self.assertFalse(options.PCDMOE.CLASS_HELDOUT_RECIPE)
-                self.assertFalse(options.PCDMOE.BASE_TRANSFER_ENABLE)
+                self.assertTrue(options.PCDMOE.BASE_TRANSFER_ENABLE)
                 self.assertFalse(options.CHECKPOINT.BASE_INIT)
                 self.assertFalse(options.CHECKPOINT.BASE_ADAPTER_INIT)
                 self.assertFalse(options.PERFORMANCE_ACCEPTANCE.ENABLE)

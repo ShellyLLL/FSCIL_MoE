@@ -166,3 +166,33 @@ class ReadoutTests(TestCase):
         self.assertEqual(diag["shot_delta_pp"], 0.)
         self.assertEqual(diag["net_vs_v6_by_task"], [-1, -1])
         self.assertEqual(diag["net_correct_by_task"], [-1, -1])
+
+    def test_conditional_scoring_is_fixed_even_when_v7_classifies_every_example(self):
+        from utils.evaluator import AccuracyEvaluator
+        r = self.runner
+        groups = [[9], [2]]
+        r.evaluator = AccuracyEvaluator(groups)
+        r.data_manager.class_index_in_task = groups
+        r.data_manager.get_dataloader.return_value = [{"image": torch.eye(2), "label": torch.tensor([9, 2])}]
+        r.model_without_dp.visual_readout = Mock(return_value=(torch.eye(2), torch.eye(2)))
+        ids = torch.tensor([9, 2])
+        bank = dict(image_proto=torch.eye(2).flip(0), class_ids=ids, diagnostic_raw_centers=torch.eye(2),
+                    diagnostic_v7_centers=torch.eye(2), axis_strength=.25,
+                    relation_geometry={}, readout="multiscale", base_direction=torch.zeros(2),
+                    reference=dict(image_proto=torch.eye(2), class_ids=ids, base_metric=None,
+                                   base_direction=torch.zeros(2)))
+        result = r.inference_task_bilevel(1, bank)
+        diag = result["relation_diagnostics"]
+        self.assertEqual(diag["v7_acc"], 100.)
+        self.assertEqual(diag["v8_acc"], 0.)
+        self.assertEqual(diag["lost_vs_v7_by_task"], [1, 1])
+        self.assertEqual(result["mean_acc"], 0.)
+        self.assertEqual(diag["deployed"], "v8")
+        r.model_without_dp.visual_readout.assert_called_once()
+
+    def test_v8_rejects_corrupt_base_statistics(self):
+        self.runner._deployment_classifier([self.base])
+        deployment = self.base["deployment"]
+        deployment["statistics"]["between"][0, 1] = float("nan")
+        with self.assertRaisesRegex(ValueError, "conditional prototype"):
+            self.runner._validate_deployment(self.base, 0)

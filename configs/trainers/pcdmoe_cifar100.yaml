@@ -4,4 +4,4 @@ DATASET:
 TRAINER:
   BiMC:
     CHECKPOINT:
-      DIR: checkpoints/pcmoe_cifar100_multiscale
+      DIR: checkpoints/pcmoe_cifar100_relation_v8

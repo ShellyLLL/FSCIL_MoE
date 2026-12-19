@@ -92,7 +92,8 @@ def pool_source_views(features):
     return F.normalize(F.normalize(features.float(),dim=-1).mean(1),dim=-1)
 
 
-def _episode_logits(tail, parameters, prefix, support_prefix, base_bank, class_ids, metric=None, prior=None, alpha=0.0):
+def _episode_logits(tail, parameters, prefix, support_prefix, base_bank, class_ids, metric=None,
+                    prior=None, alpha=0.0, relation_graph=None, relation_weight=None):
     current = dict(tail.named_parameters())
     weights = {name: value.to(current[name].dtype) for name, value in parameters.items()}
     if prefix is support_prefix:
@@ -116,14 +117,19 @@ def _episode_logits(tail, parameters, prefix, support_prefix, base_bank, class_i
     if prior is not None:
         novel = F.normalize((1 - alpha) * novel + alpha * prior, dim=-1)
     bank = base_bank.index_copy(0, class_ids, novel.detach())
+    if relation_graph is not None:
+        bank = transfer_visual_prototypes(bank, relation_graph, relation_weight, metric)
     return 100.0 * (metric_unit(features, metric) @ metric_unit(bank, metric).T)
 
 
 def fit_expert_template(visual, block_id, adapter, support, query, bank, *,
                         shot, way, episodes, inner_lr, outer_lr, seed, metric=None,
                         inner_steps=1, old_query_weight=1.0, semantic=None, visual_prior=None,
-                        alpha=0.0, temperature=0.07, top_k=5):
+                        alpha=0.0, temperature=0.07, top_k=5,
+                        relation_graph=None, relation_weight=None):
     """FOMAML on untouched Base sources, using the deployed tail and one virtual expert."""
+    if (relation_graph is None) != (relation_weight is None):
+        raise ValueError("Meta-training requires both the graph and its frozen transformation.")
     if (not 1 <= way <= bank.size(0) or support.size(1) < shot
             or episodes < 1 or inner_steps < 1 or old_query_weight < 0
             or not all(math.isfinite(v) for v in (inner_lr, outer_lr, old_query_weight))
@@ -165,7 +171,7 @@ def fit_expert_template(visual, block_id, adapter, support, query, bank, *,
                 # Deployment classifies one query view against complete pooled
                 # Support prototypes. Do the same here; only Query needs gradients.
                 logits = _episode_logits(tail, fast, selected_support, selected_support,
-                                         bank, indices, metric, prior, alpha)
+                                         bank, indices, metric, prior, alpha, relation_graph, relation_weight)
                 inner_grads = torch.autograd.grad(F.cross_entropy(logits, support_targets), tuple(fast.values()))
                 fast = {
                     name: (value - inner_lr * grad).detach().requires_grad_(True)
@@ -181,7 +187,7 @@ def fit_expert_template(visual, block_id, adapter, support, query, bank, *,
                 selected_query = torch.cat((selected_query, old_prefix))
             # All outer queries use the same fast weights and Support bank.
             outer_logits = _episode_logits(tail, fast, selected_query, selected_support,
-                                           bank, indices, metric, prior, alpha)
+                                           bank, indices, metric, prior, alpha, relation_graph, relation_weight)
             logits = outer_logits[:way]
             objective = F.cross_entropy(logits, indices)
             if old_query_weight > 0 and old_ids.numel():

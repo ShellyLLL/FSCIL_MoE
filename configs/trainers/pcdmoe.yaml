@@ -22,7 +22,9 @@ TRAINER:
       INCREMENTAL_GATE_BIAS_INIT: -2.0
       FEATURE_SPACE_HARD_ADMISSION: true
       BILEVEL_CALIBRATION: false
+      SEMANTIC_TEMPERATURE: 0.15  # Retained for the v7 checkpoint contract.
     PCDMOE:
+      BASE_TRANSFER_ENABLE: true
       BASE_VISUAL_GEOMETRY_WEIGHT: 1.0
       ROBUST_RD: true
       RD_RESPONSIBILITY_TEMPERATURE: 0.5
@@ -35,7 +37,12 @@ TRAINER:
       # Two orientations at each of two scales. One vote per original image.
       PROTOTYPE_VIEWS: 2
       VISUAL_READOUT: multiscale
+      CONDITIONAL_PROTOTYPES: true
+    OPTIM:
+      LR_BASE_MOE: 3.0e-05
     INCREMENTAL:
+      ROUTING_PRESERVATION_WEIGHT: 2.0
+      LAYER_FEATURE_PRESERVATION_WEIGHT: 8.0
       HISTORICAL_CE_WEIGHT: 1.0
     CHECKPOINT:
-      DIR: checkpoints/pcmoe_relation_v7
+      DIR: checkpoints/pcmoe_relation_v8

@@ -24,6 +24,7 @@ from models.pcdmoe import (build_base_bank, capture_birth_targets, class_medians
                           reset_validation_descriptors, global_anchor_objective, base_visual_geometry_loss,
                           balance_visual_prototypes, fit_visual_relation_weight, semantic_relation_graph,
                           transfer_visual_prototypes, base_visual_direction, deployment_unit)
+from models.prototype_statistics import estimate_visual_nodes, fit_prototype_statistics, fit_direction_strength
 from utils.evaluator import AccuracyEvaluator
 
 
@@ -417,7 +418,7 @@ class Runner:
             policy["version"] = 29
             policy["pcdmoe"] = dict(option)
             for key in ("SEMANTIC_RELATION_TRANSFER", "SHOT_AWARE_PROTOTYPES", "BASE_DIRECTION_METRIC",
-                        "VISUAL_READOUT", "BASE_SEMANTIC_CE_WEIGHT", "RELATION_EPOCHS", "RELATION_LR"):
+                        "VISUAL_READOUT", "CONDITIONAL_PROTOTYPES", "BASE_SEMANTIC_CE_WEIGHT", "RELATION_EPOCHS", "RELATION_LR"):
                 policy["pcdmoe"].pop(key, None)
             if not float(_cfg_value(option, "BASE_VISUAL_GEOMETRY_WEIGHT", 0.0)):
                 policy["pcdmoe"].pop("BASE_VISUAL_GEOMETRY_WEIGHT", None)
@@ -466,7 +467,8 @@ class Runner:
                 "expert_admission": bool(_cfg_value(moe, "FEATURE_SPACE_HARD_ADMISSION", False)),
             }
             if self._readout() != "legacy":
-                policy["semantic_relation_transfer"].update(version=7, readout=self._readout())
+                policy["semantic_relation_transfer"].update(
+                    version=8 if self._conditional_nodes() else 7, readout=self._readout())
         return policy
 
     def _class_heldout_recipe(self):
@@ -735,6 +737,18 @@ class Runner:
         if "cuda" in state and torch.cuda.is_available():
             torch.cuda.set_rng_state_all(state["cuda"])
 
+    @staticmethod
+    def _matches_previous_training_profile(saved, configured):
+        """Recognize the complete pre-unification profile, never arbitrary overrides."""
+        if "pcdmoe" not in configured:
+            return False
+        legacy = copy.deepcopy(configured)
+        legacy["pcdmoe"]["BASE_TRANSFER_ENABLE"] = False
+        legacy["semantic_temperature"] = 0.07
+        legacy["optimizer"]["lr_base_moe"] = 1e-4
+        legacy["incremental"].update(routing_preservation_weight=1., layer_feature_preservation_weight=1.)
+        return saved == legacy
+
     def _load_resume_checkpoint_if_requested(self):
         resume = _cfg_value(self._checkpoint_cfg(), "RESUME", "")
         if not resume:
@@ -833,14 +847,15 @@ class Runner:
         source_version = saved_relation.get("version") if isinstance(saved_relation, dict) else None
         target_version = configured_policy.get("semantic_relation_transfer", {}).get("version")
         old_hidden = source_version == 7 and saved_relation.get("readout") == "hidden"
-        migrate_readout = target_version == 7 and (source_version in (3, 5, 6) or old_hidden)
+        migrate_readout = (target_version in (7, 8) and (source_version in (3, 5, 6) or old_hidden
+                            or (source_version == 7 and target_version == 8)))
         if migrate_readout or (source_version, target_version) in ((3, 5), (3, 6), (5, 6)):
             # Only Session 0 has a complete, reproducible history in one file.
             if completed_session != 0:
                 if old_hidden:
                     raise ValueError("Hidden-CLS birth centers cannot be mixed with multiscale centers. "
                                      "Resume the original session_00.pth in a separate directory.")
-                raise ValueError("Resume with session_00.pth or use --replay_v5 for a frozen v5 run.")
+                raise ValueError("Resume with session_00.pth or replay the complete history via --replay_v5 or --replay_v7.")
             if self._checkpoint_enabled() and path.resolve().parent == self._checkpoint_dir().resolve():
                 raise ValueError("Set a separate TRAINER.BiMC.CHECKPOINT.DIR to preserve the previous run.")
             checkpoint_policy = copy.deepcopy(checkpoint_policy)
@@ -875,6 +890,15 @@ class Runner:
             refit_base = checkpoint_policy == legacy
             if refit_base and self._checkpoint_enabled() and path.resolve().parent == self._checkpoint_dir().resolve():
                 raise ValueError("Set TRAINER.BiMC.CHECKPOINT.DIR to a separate directory for the refitted Base.")
+        # Older Base templates are reused as-is. Only a new Base run trains
+        # the unified objective. Never relax compatibility for v8 resumes.
+        replay = (not self._checkpoint_enabled() and target_version in (5, 7)
+                  and not _cfg_value(self.cfg.DATASET, "SUPPORT_MANIFEST_AUTO_SAVE", True))
+        if (checkpoint_policy != configured_policy and source_version in (3, 5, 6, 7)
+                and (replay or (migrate_readout and completed_session == 0))
+                and self._matches_previous_training_profile(checkpoint_policy, configured_policy)):
+            print("=> [Compatibility] Frozen legacy Base training profile and FOMAML templates.")
+            configured_policy = checkpoint_policy
         if checkpoint_policy != configured_policy and not refit_base:
             raise ValueError(
                 "Checkpoint expansion policy does not match the configured Session-level "
@@ -1111,10 +1135,10 @@ class Runner:
             if relation_state != self._uses_semantic_relation_transfer():
                 raise ValueError("Checkpoint prototype calibration does not match semantic relation transfer settings.")
             if relation_state:
-                if old_hidden and migrate_readout:
+                if migrate_readout:
                     # Only Base can be rebuilt with all original training sources.
                     state.pop("deployment", None)
-                elif source_version == 7:
+                elif source_version in (7, 8):
                     self._validate_deployment(state, session_index)
                 if session_index == 0:
                     weight = state.get("visual_relation_weight")
@@ -2847,6 +2871,9 @@ class Runner:
     def _readout(self):
         return _cfg_value(self._pcdmoe(), "VISUAL_READOUT", "legacy")
 
+    def _conditional_nodes(self):
+        return self._readout() == "multiscale" and _cfg_value(self._pcdmoe(), "CONDITIONAL_PROTOTYPES", False)
+
     def _validate_deployment(self, state, session):
         """Check the extra frozen statistics before allowing incremental resume."""
         bank = state.get("deployment")
@@ -2857,6 +2884,11 @@ class Runner:
                     and tensor.shape == shape and torch.isfinite(tensor).all())
 
         required = {"image_proto"}
+        if self._conditional_nodes():
+            if session:
+                required.add("estimated_proto")
+            else:
+                required.update(("statistics", "axis_strength"))
         if session == 0:
             required.update(("visual_relation_weight", "base_metric", "final_feature_anchors"))
         if (not isinstance(bank, dict) or set(bank) != required
@@ -2865,7 +2897,22 @@ class Runner:
                                       torch.ones_like(bank["image_proto"][:, 0]), atol=1e-4)):
             raise ValueError(f"Invalid deployment center bank for session {session}.")
         if session:
+            if self._conditional_nodes():
+                nodes = bank["estimated_proto"]
+                if (not valid(nodes, bank["image_proto"].shape)
+                        or not torch.allclose(nodes.norm(dim=1), torch.ones_like(nodes[:, 0]), atol=1e-4)):
+                    raise ValueError("Invalid frozen conditional visual nodes.")
             return
+        if self._conditional_nodes():
+            stats = bank["statistics"]
+            if (not isinstance(bank["axis_strength"], float) or not 0 <= bank["axis_strength"] <= 1
+                    or not isinstance(stats, dict) or set(stats) != {"means", "within", "between"}
+                    or not valid(stats["means"], bank["image_proto"].shape)
+                    or not torch.allclose(F.normalize(stats["means"], dim=1), bank["image_proto"], atol=1e-5)
+                    or any(not valid(stats[k], (dim, dim))
+                           or not torch.allclose(stats[k], stats[k].T, atol=1e-6)
+                           for k in ("within", "between"))):
+                raise ValueError("Invalid Base conditional prototype statistics.")
         metric, anchors = bank["base_metric"], bank["final_feature_anchors"]
         labels = state["final_feature_anchors"]["labels"]
         if (not valid(bank["visual_relation_weight"], (dim, dim))
@@ -2890,7 +2937,7 @@ class Runner:
         return metric, weight
 
     @torch.no_grad()
-    def _fit_deployment(self, states):
+    def _fit_deployment(self, states, *, saved=None):
         """Encode only this session's training sources with its frozen birth encoder."""
         session = len(states) - 1
         state = states[-1]
@@ -2914,9 +2961,10 @@ class Runner:
         count = len(state["class_ids"])
         if not torch.equal(torch.bincount(columns, minlength=count).cpu(), state["support_count"].cpu().reshape(-1)):
             raise ValueError("Deployment Support counts differ from the birth bank.")
-        centers = F.normalize(torch.stack([x[columns == i].mean(0) for i in range(count)]), dim=-1)
-        deployment = {"image_proto": centers}
-        if session == 0:
+        means = torch.stack([x[columns == i].mean(0) for i in range(count)])
+        centers = F.normalize(means, dim=-1)
+        deployment = {"image_proto": centers} if saved is None else dict(saved)
+        if session == 0 and saved is None:
             metric, weight = self._fit_relation_space(x, columns, centers, state["text_features"])
             anchors = state["final_feature_anchors"]
             selected = torch.isin(sources, anchors["source_ids"].cpu()).to(x.device)
@@ -2924,6 +2972,23 @@ class Runner:
                 raise ValueError("Missing Base anchor in the deployment Support.")
             deployment.update(base_metric=metric, visual_relation_weight=weight,
                               final_feature_anchors={"final_features": x[selected], "labels": labels[selected]})
+        if self._conditional_nodes():
+            if saved is not None:
+                # v7 saved unit directions. Recover lengths from the original training sources.
+                means = means.norm(dim=1, keepdim=True) * saved["image_proto"].to(means)
+            if session == 0:
+                metric = deployment["base_metric"]
+                deployment["statistics"] = fit_prototype_statistics(x, columns, means, state["text_features"], metric)
+                raw = deployment["image_proto"].to(x)
+                graph = semantic_relation_graph(state["text_features"].to(x))
+                updated = transfer_visual_prototypes(raw, graph, deployment["visual_relation_weight"].to(x), metric)
+                deployment["axis_strength"] = fit_direction_strength(
+                    metric_unit(x, metric), columns, metric_unit(updated, metric), base_visual_direction(raw, metric))
+            else:
+                base = states[0]["deployment"]
+                deployment["estimated_proto"] = estimate_visual_nodes(
+                    means, state["support_count"], state["text_features"], states[0]["text_features"],
+                    base["statistics"], base["base_metric"])
         self._validate_deployment({**state, "deployment": deployment}, session)
         state["deployment"] = self._cpu_copy(deployment)
         print(f"=> [Visual-Readout][S{session}] mode={self._readout()} sources={len(x)} dim={x.size(1)}")
@@ -2941,7 +3006,8 @@ class Runner:
                 self._fit_deployment(states)
             finally:
                 self._restore_rng_state(rng)
-        bank = self._semantic_relation_classifier([{**s, **s["deployment"]} for s in states])
+        deployed = [{**s, **s["deployment"]} for s in states]
+        bank = self._semantic_relation_classifier(deployed)
         bank["readout"] = self._readout()
         # Only the diagnostic code scores the original projected features.
         bank["reference"] = self._semantic_relation_classifier(states)
@@ -2990,8 +3056,21 @@ class Runner:
                 (deployment_unit(whitened_raw, direction) * deployed_graph).sum(1).min())
             geometry["min_deployed_shot_cos"] = float(
                 (deployed_graph * deployment_unit(whitened_bank, direction)).sum(1).min())
+        conditional = None
+        if "statistics" in states[0]:
+            parts = [states[0]["image_proto"].to(visual)]
+            parts.extend(s["estimated_proto"].to(visual) for s in states[1:])
+            nodes = torch.cat(parts)[order]
+            conditional = transfer_visual_prototypes(nodes, graph, weight, metric)
+            if not torch.isfinite(conditional).all():
+                raise FloatingPointError("Invalid conditional graph update.")
+            geometry["axis_strength"] = states[0]["axis_strength"]
+            geometry["min_raw_conditional_cos"] = float((raw * nodes).sum(1).min())
         print(f"=> [Semantic-Relation] classes={ids.numel()} {json.dumps(geometry)}", flush=True)
-        return {"class_ids": ids, "image_proto": bank, "prototype_calibration": "semantic_relation_transfer",
+        return {"axis_strength": states[0].get("axis_strength"),
+                "diagnostic_v7_centers": bank if conditional is not None else None,
+                "class_ids": ids, "image_proto": conditional if conditional is not None else bank,
+                "prototype_calibration": "semantic_relation_transfer",
                 "base_metric": metric, "diagnostic_raw_centers": raw, "base_direction": direction,
                 "deploy_v6": _cfg_value(self._pcdmoe(), "BASE_DIRECTION_METRIC", False),
                 "diagnostic_graph_centers": graph_bank if bank is not graph_bank else None,
@@ -3251,6 +3330,10 @@ class Runner:
         use_semantic_prior = (not self._uses_semantic_relation_transfer()
                               and state.get("prototype_calibration") != "bimc")
         devices = [bank.device.index or 0] if bank.is_cuda else []
+        graph, transform = None, None
+        if self._conditional_nodes() and self._uses_semantic_relation_transfer():
+            graph = semantic_relation_graph(state["text_features"].to(bank))
+            transform = state["visual_relation_weight"].to(bank)
         with torch.random.fork_rng(devices=devices):
             for block, adapter in self._moe_adapters():
                 templates[block] = fit_expert_template(
@@ -3258,7 +3341,7 @@ class Runner:
                     shot=int(self.cfg.DATASET.NUM_INC_SHOT), way=int(self.cfg.DATASET.NUM_INC_CLS),
                     episodes=episodes, inner_lr=float(settings.META_INNER_LR),
                     outer_lr=float(settings.META_OUTER_LR), seed=int(self.cfg.SEED),
-                    metric=state.get("base_metric"),
+                    metric=state.get("base_metric"), relation_graph=graph, relation_weight=transform,
                     inner_steps=int(settings.META_INNER_STEPS),
                     old_query_weight=float(settings.META_OLD_QUERY_WEIGHT),
                     semantic=(F.normalize(state["description_proto"].to(self.device).float(), dim=-1)
@@ -3307,6 +3390,13 @@ class Runner:
                     features[labels == index].mean(0) for index in range(len(class_ids))]), dim=-1)
                 state["base_visual_prior"] = state["image_proto"]
                 state["semantic_calibration_alpha"] = 0.0
+                if self._conditional_nodes() and self._pcdmoe().META_EPISODES:
+                    # Exclude both held-out episode pools from the provisional fit.
+                    devices = [features.device.index or 0] if features.is_cuda else []
+                    with torch.random.fork_rng(devices=devices):
+                        state["base_metric"], state["visual_relation_weight"] = self._fit_relation_space(
+                            features, labels, state["image_proto"], state["text_features"])
+                    print(f"=> [FOMAML] training-only metric and relation graph, sources={len(labels)}")
                 with torch.enable_grad():
                     self._base_pcdmoe_templates(state, support_loader, query_loader)
             if support_loader is not None and query_loader is not None:
@@ -4551,21 +4641,44 @@ class Runner:
         """Print complete diagnostics only. Never use evaluation labels to choose a readout."""
         if not diagnostics:
             return
-        for label in ("v5", "v6", "before_direction", "v7"):
+        for label in ("v5", "v6", "before_direction", "v7", "conditional", "v8"):
             key = f"{label}_acc"
             if all(key in row for row in diagnostics):
                 curve = [row[key] for row in diagnostics]
                 print(f"=> [{tag}][{label}] accuracy={curve} AA={np.mean(curve):.3f} "
                       f"PD={curve[0]-curve[-1]:.3f}")
 
+        # A lower PD may simply reflect a lower initial accuracy. Separate
+        # the change on Base examples from the mass of the new classes.
+        last = diagnostics[-1]
+        if "task_sizes" not in last or len(last["task_sizes"]) < 2:
+            return
+        sizes = np.asarray(last["task_sizes"])
+        if not sizes[1:].sum():
+            return
+        for label, key in (("v7", "v7_task_acc"), ("v8", "final_task_acc")):
+            if not all(f"{label}_acc" in row for row in diagnostics):
+                continue
+            base = last[key][0]
+            novel = np.average(last[key][1:], weights=sizes[1:])
+            base_drop = diagnostics[0][f"{label}_acc"] - base
+            gap = (base - novel) * sizes[1:].sum() / sizes.sum()
+            print(f"=> [{tag}-PD][{label}] final_base={base:.2f} final_incremental_micro={novel:.2f} "
+                  f"base_drop_pp={base_drop:.3f} weighted_gap_pp={gap:.3f}")
+
     def replay_v5(self, directory, scoring_cfg):
+        return self.replay_checkpoints(directory, scoring_cfg, source_version=5)
+
+    def replay_checkpoints(self, directory, scoring_cfg, *, source_version):
         """Restore frozen encoders. Recompute the curve without updating source checkpoints."""
         if self._resume_completed_session != 0 or self._checkpoint_enabled():
-            raise ValueError("Read-only replay must start from a v3 or v5 session_00.pth.")
+            raise ValueError("Read-only replay must start from session_00.pth.")
+        if source_version not in (5, 7):
+            raise ValueError("Replay requires v5 or unified v7 checkpoints.")
         sources = [directory / f"session_{i:02d}.pth" for i in range(1, self._end_task() + 1)]
         for path in sources:
             if not path.is_file():
-                raise FileNotFoundError(f"Missing v5 Session checkpoint: {path}")
+                raise FileNotFoundError(f"Missing v{source_version} Session checkpoint: {path}")
 
         original = self.cfg
         manifest = self._support_manifest_hash()
@@ -4590,20 +4703,29 @@ class Runner:
                 if self._readout() != "legacy":
                     self._validate_semantic_relation_config()
                     for history, cached in zip(self._resume_state_dict_list, deployments):
+                        if source_version == 7 and not torch.equal(
+                                history["deployment"]["image_proto"], cached["image_proto"]):
+                            raise ValueError(f"Deployment history changed at {path}.")
                         history["deployment"] = cached
+                    if source_version == 7:
+                        current = self._resume_state_dict_list[-1].get("deployment")
+                        if current is None:
+                            raise ValueError("Replay requires unified multiscale v7 checkpoints.")
+                        self.model.eval()
+                        self._fit_deployment(self._resume_state_dict_list, saved=current)
                 acc = self._score_restored_session()
                 if self._readout() != "legacy":
                     deployments.append(self._resume_state_dict_list[-1]["deployment"])
                 diagnostics.append(acc["relation_diagnostics"])
             finally:
                 self.cfg = original
-            reference.append(acc["relation_diagnostics"]["v5_acc"])
-            print(f"=> [Frozen-v5][S{session}] support_manifest={manifest} "
+            reference.append(acc["relation_diagnostics"][f"v{source_version}_acc"])
+            print(f"=> [Frozen-v{source_version}][S{session}] support_manifest={manifest} "
                   f"saved={saved[-1]:.2f} reproduced={reference[-1]:.2f} final={acc['mean_acc']:.2f}")
             self.acc_list, self.task_acc_list = scores, tasks
             self._record_accuracy(session, acc)
         if saved != reference:
-            print(f"=> [Replay] Recomputed v5 differs from the saved scores {saved}. "
+            print(f"=> [Replay] Recomputed v{source_version} differs from the saved scores {saved}. "
                   "Check the input dataset, preprocessing and precision.")
         self._report_paired_curves("Replay", diagnostics)
         return scores
@@ -4842,6 +4964,15 @@ class Runner:
         prototypes = metric_unit(state_dict["image_proto"].to(self.device), metric)
         reference = state_dict.get("reference")
         readout_direction = state_dict.get("base_direction") if reference is not None else None
+        v7_centers = state_dict.get("diagnostic_v7_centers")
+        conditional = prototypes if v7_centers is not None else None
+        conditional_scores, final_scores = [], []
+        if conditional is not None:
+            if readout_direction is None:
+                raise ValueError("Conditional prototypes require the unified multiscale bank.")
+            axis = math.sqrt(state_dict["axis_strength"]) * readout_direction.to(prototypes)
+            final_bank = deployment_unit(conditional, axis)
+            prototypes = metric_unit(v7_centers.to(self.device), metric)
         readout_scores = []
         if readout_direction is not None:
             readout_direction = readout_direction.to(prototypes)
@@ -4884,6 +5015,9 @@ class Runner:
                         visual = F.normalize(visual.float(), dim=-1) + F.normalize(mirror.float(), dim=-1)
             features = metric_unit(visual, metric)
             all_logits.append(100.0 * features @ prototypes.T)
+            if conditional is not None:
+                conditional_scores.append(100.0 * features @ conditional.T)
+                final_scores.append(100.0 * deployment_unit(features, axis) @ final_bank.T)
             if readout_direction is not None:
                 readout_scores.append(100.0 * deployment_unit(features, readout_direction) @ readout_bank.T)
             projected = features
@@ -4903,7 +5037,8 @@ class Runner:
         v6_logits = torch.cat(direction_scores) if direction_scores else v5_logits
         logits = v6_logits if use_v6 else shot_logits
         if readout_scores:
-            logits = torch.cat(readout_scores)
+            v7_logits = torch.cat(readout_scores)
+            logits = torch.cat(final_scores) if conditional is not None else v7_logits
         targets = torch.cat(all_targets, dim=0)
         result = self.evaluator.calc_accuracy(logits, targets, task_id, class_ids=class_ids)
         if raw_centers is not None:
@@ -4936,10 +5071,14 @@ class Runner:
                 v6 = (result if use_v6 else self.evaluator.calc_accuracy(
                     v6_logits, targets, task_id, class_ids=class_ids))
                 if reference is not None:
-                    comparison.update(v7_acc=float(result["mean_acc"]), readout=state_dict["readout"],
+                    v7 = (result if conditional is None else self.evaluator.calc_accuracy(
+                        v7_logits, targets, task_id, class_ids=class_ids))
+                    comparison.update(v7_acc=float(v7["mean_acc"]), readout=state_dict["readout"],
+                                      v7_task_acc=[float(v) for v in v7["task_acc"]],
                                       before_direction_acc=float(shot["mean_acc"]),
-                                      v7_delta_vs_v5_pp=round(float(result["mean_acc"] - v5["mean_acc"]), 2),
-                                      v7_delta_vs_v6_pp=round(float(result["mean_acc"] - v6["mean_acc"]), 2))
+                                      before_direction_task_acc=[float(v) for v in shot["task_acc"]],
+                                      v7_delta_vs_v5_pp=round(float(v7["mean_acc"] - v5["mean_acc"]), 2),
+                                      v7_delta_vs_v6_pp=round(float(v7["mean_acc"] - v6["mean_acc"]), 2))
                 compared = logits if reference is not None else v6_logits
                 change = (class_ids[compared.argmax(1)].eq(targets).long()
                           - class_ids[v5_logits.argmax(1)].eq(targets).long())
@@ -4950,13 +5089,29 @@ class Runner:
                     change6 = (class_ids[logits.argmax(1)].eq(targets).long()
                                - class_ids[v6_logits.argmax(1)].eq(targets).long())
                     comparison["net_vs_v6_by_task"] = (masks * change6).sum(1).tolist()
+                    if conditional is not None:
+                        correct = class_ids[logits.argmax(1)].eq(targets)
+                        previous = class_ids[v7_logits.argmax(1)].eq(targets)
+                        unscaled = self.evaluator.calc_accuracy(
+                            torch.cat(conditional_scores), targets, task_id, class_ids=class_ids)
+                        comparison.update(
+                            conditional_acc=float(unscaled["mean_acc"]),
+                            conditional_delta_pp=round(float(unscaled["mean_acc"] - shot["mean_acc"]), 2),
+                            axis_delta_pp=round(float(result["mean_acc"] - unscaled["mean_acc"]), 2),
+                            v8_acc=float(result["mean_acc"]), task_sizes=masks.sum(1).tolist(),
+                            v8_delta_vs_v7_pp=round(float(result["mean_acc"] - v7["mean_acc"]), 2),
+                            v8_delta_vs_before_direction_pp=round(float(result["mean_acc"] - shot["mean_acc"]), 2),
+                            gained_vs_v7_by_task=(masks & correct & ~previous).sum(1).tolist(),
+                            lost_vs_v7_by_task=(masks & ~correct & previous).sum(1).tolist(),
+                        )
                 gains = (masks & (change > 0)).sum(1)
                 losses = (masks & (change < 0)).sum(1)
+                readout_label = "v8" if conditional is not None else "v7"
                 comparison.update(
                     v5_acc=float(v5["mean_acc"]), v5_task_acc=[float(v) for v in v5["task_acc"]],
                     v6_acc=float(v6["mean_acc"]), v6_task_acc=[float(v) for v in v6["task_acc"]],
-                    deployed="v7" if reference is not None else "v6" if use_v6 else "v5",
-                    compared_to_v5="v7" if reference is not None else "v6",
+                    deployed=readout_label if reference is not None else "v6" if use_v6 else "v5",
+                    compared_to_v5=readout_label if reference is not None else "v6",
                     direction_delta_pp=round(float(v6["mean_acc"] - v5["mean_acc"]), 2),
                     gained=int((change > 0).sum()), lost=int((change < 0).sum()),
                     gained_by_task=gains.tolist(), lost_by_task=losses.tolist(),
