@@ -246,7 +246,7 @@ class ReadoutTests(TestCase):
         with self.assertRaisesRegex(ValueError, "conditional prototype"):
             self.runner._validate_deployment(self.base, 0)
 
-    def test_v9_keeps_exact_v7_base_and_all_earlier_scoring_rows(self):
+    def test_v11_keeps_exact_v7_base_and_all_earlier_scoring_rows(self):
         from models.pcdmoe import deployment_unit
         from utils.evaluator import AccuracyEvaluator
         r = self.runner
@@ -271,7 +271,7 @@ class ReadoutTests(TestCase):
         r.data_manager.class_index_in_task = groups
         r.evaluator = AccuracyEvaluator(groups)
         session = r.inference_task_bilevel(0, restored)["relation_diagnostics"]
-        self.assertEqual(session["v7_acc"], session["v9_acc"])
+        self.assertEqual(session["v7_acc"], session["v11_acc"])
         states = [base]
         manifest = r.data_manager.get_support_manifest()
         r.data_manager.get_support_manifest = lambda: manifest
@@ -345,6 +345,7 @@ class ReadoutTests(TestCase):
         from utils.evaluator import AccuracyEvaluator
 
         r = self.runner
+        r._legacy_comparison = True
         groups = [[9, 2], [4]]
         r.data_manager.class_index_in_task = groups
         r.data_manager.num_tasks = 2

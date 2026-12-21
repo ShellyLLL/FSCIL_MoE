@@ -136,7 +136,7 @@ class PCDMoETests(unittest.TestCase):
         before = {name: value.detach().clone() for name, value in visual.state_dict().items()}
         template = fit_expert_template(
             visual, 0, adapter, prefixes, torch.randn_like(prefixes), bank,
-            shot=1, way=2, episodes=2, inner_lr=0.1, outer_lr=0.001, seed=5,
+            batch_size=2, episodes=2, inner_lr=0.1, outer_lr=0.001, seed=5,
         )
         self.assertEqual(adapter.num_experts, 2)
         for name, value in visual.state_dict().items():
@@ -264,9 +264,9 @@ class FullSupportProtocolTests(unittest.TestCase):
         prefix = torch.randn(3, 2, 5, 8)
         bank = torch.nn.functional.normalize(torch.randn(3, 4), dim=-1)
         result = fit_expert_template(visual, 0, adapter, prefix, torch.randn_like(prefix), bank,
-                                    shot=1, way=2, episodes=2, inner_lr=.1, outer_lr=.001, seed=9,
+                                    batch_size=2, episodes=2, inner_lr=.1, outer_lr=.001, seed=9,
                                     metric=torch.diag(torch.tensor([1., 2., 3., 4.])),
-                                    inner_steps=2, semantic=bank, visual_prior=bank, alpha=.2)
+                                    inner_steps=2)
         self.assertTrue(all(torch.isfinite(v).all() for v in result.values()))
         for k, v in visual.state_dict().items():
             torch.testing.assert_close(v, before[k], rtol=0, atol=0)
@@ -349,7 +349,7 @@ class RDCalibrationTests(unittest.TestCase):
                 self.assertEqual(policy["session_statistic"], "max_class_min_historical_rd_median_z")
                 self.assertEqual(policy["expert_initialization"], "base_fomaml_layer_template")
                 self.assertEqual(policy["rd_validation"], "source_exclusive_base_support_class_medians")
-                self.assertEqual(policy["semantic_relation_transfer"]["version"], 10)
+                self.assertEqual(policy["semantic_relation_transfer"]["version"], 11)
                 runner.cfg.defrost()
                 runner.cfg.TRAINER.BiMC.PCDMOE.VISUAL_READOUT = "legacy"
                 self.assertEqual(runner._expansion_policy()["semantic_relation_transfer"]["version"], 5)
@@ -545,7 +545,7 @@ class BaseTransferTests(unittest.TestCase):
         query=torch.randn(3,2,5,8)
         bank=torch.nn.functional.normalize(torch.randn(3,4),dim=-1)
         template=fit_expert_template(visual,0,adapter,support,query,bank,
-            shot=1,way=2,episodes=2,inner_lr=.1,outer_lr=.001,seed=9,inner_steps=2)
+            batch_size=2,episodes=2,inner_lr=.1,outer_lr=.001,seed=9,inner_steps=2)
         self.assertTrue(all(torch.isfinite(v).all() for v in template.values()))
         for k,v in visual.state_dict().items():torch.testing.assert_close(v,before[k],rtol=0,atol=0)
 

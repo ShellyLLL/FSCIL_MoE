@@ -8,7 +8,7 @@ import torch.nn.functional as F
 
 from engine.engine import Runner
 from main import run_training, setup_cfg
-from models.pcdmoe import _episode_logits, metric_unit, transfer_visual_prototypes
+from models.pcdmoe import _base_logits, metric_unit, transfer_visual_prototypes
 from models.prototype_statistics import _semantic_weights, estimate_visual_nodes, fit_prototype_statistics
 
 
@@ -69,18 +69,11 @@ class ConditionalStatisticsTests(TestCase):
             with self.assertRaisesRegex(ValueError, "original-image"):
                 estimate_visual_nodes(x, torch.tensor(invalid), text, self.text, stats, self.metric)
 
-    def test_episode_replaces_slots_before_global_graph_and_metric(self):
-        support = self.x[:4]
+    def test_template_classifies_against_unchanged_full_bank(self):
         query = self.x[5:].clone().requires_grad_()
-        ids = torch.tensor([2, 0])
-        g = torch.eye(5) + .05
-        weight = .1 * torch.eye(12)
-        logits = _episode_logits(torch.nn.Identity(), {}, query, support, self.p, ids,
-                                 self.metric, relation_graph=g, relation_weight=weight)
-        bank = self.p.clone()
-        bank[ids] = F.normalize(support.reshape(2, 2, -1).mean(1), dim=1)
-        global_nodes = transfer_visual_prototypes(bank, g, weight, self.metric)
-        expected = 100 * metric_unit(query, self.metric) @ metric_unit(global_nodes, self.metric).T
+        bank = metric_unit(self.p, self.metric)
+        logits = _base_logits(torch.nn.Identity(), {}, query, bank, self.metric, None)
+        expected = 100 * metric_unit(query, self.metric) @ bank.T
         torch.testing.assert_close(logits, expected)
         logits.sum().backward()
         self.assertGreater(float(query.grad.abs().sum()), 0)
@@ -96,7 +89,7 @@ class ConditionalStatisticsTests(TestCase):
             self.assertFalse(t.PCDMOE.BASE_TRANSFER_ENABLE)
             self.assertEqual(t.OPTIM.LR_BASE_MOE, 1e-4)
             self.assertEqual(t.PCDMOE.BASE_SEMANTIC_CE_WEIGHT, .5)
-            self.assertTrue(t.CHECKPOINT.DIR.endswith("_v10"))
+            self.assertTrue(t.CHECKPOINT.DIR.endswith("_v11"))
         self.assertEqual(settings[0], settings[1])
         self.assertEqual(settings[1], settings[2])
         with patch("engine.engine.Runner") as ctor, patch("main.set_seed"), patch("main.set_gpu"):

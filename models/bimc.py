@@ -284,7 +284,7 @@ class BiMC(nn.Module):
         return result
 
     @torch.no_grad()
-    def cache_support_prefixes(self, loader):
+    def cache_support_prefixes(self, loader, *, multiscale=False):
         """Cache only the frozen ViT prefix of deterministic incremental Support views."""
         if self.training:
             raise RuntimeError("Support prefix extraction requires evaluation mode.")
@@ -294,9 +294,10 @@ class BiMC(nn.Module):
             sources = batch.get("source_ids", batch.get("source_id", batch.get("index")))
             if sources is None:
                 raise ValueError("Cached Support requires stable source identities.")
-            views = [self.extract_reference_prefix_tokens(images)]
-            if self._prototype_view_count() == 2:
-                views.append(self.extract_reference_prefix_tokens(images.flip(-1)))
+            inputs = self.multiscale_views(images) if multiscale else (images,)
+            if not multiscale and self._prototype_view_count() == 2:
+                inputs = (images, images.flip(-1))
+            views = [self.extract_reference_prefix_tokens(v) for v in inputs]
             batches.append(SupportPrefixBatch(tuple(views), labels.cpu(), torch.as_tensor(sources).cpu()))
         return batches
 
@@ -607,22 +608,27 @@ class BiMC(nn.Module):
     def extract_img_feature(self, images):
         return self.clip_model.encode_image(images.to(self.device))
 
-    @torch.no_grad()
-    def visual_readout(self, images):
-        """One four-view projected embedding per source, plus the global pair for diagnostics."""
-        images = images.to(self.device)
+    @staticmethod
+    def multiscale_views(images):
         height, width = images.shape[-2:]
         dy, dx = height // 7, width // 7
         center = images[..., dy:height-dy, dx:width-dx]
         crop = F.interpolate(center, size=(height, width), mode="bicubic", align_corners=False)
 
-        def encode(view):
-            return F.normalize(self.extract_img_feature(view).float(), dim=-1)
+        return images, images.flip(-1), crop, crop.flip(-1)
 
-        # Preserve the accumulation order of the validated CUB readout.
-        global_pair = encode(images) + encode(images.flip(-1))
-        pooled = global_pair + encode(crop) + encode(crop.flip(-1))
-        return F.normalize(pooled, dim=-1), global_pair
+    def training_readout(self, images):
+        """Keep gradients only through the adapted tail of each augmented view."""
+        vectors = [self.extract_img_feature_from_reference_prefix(self.extract_reference_prefix_tokens(v))
+                   for v in self.multiscale_views(images)]
+        return pool_source_views(torch.stack(vectors, dim=1))
+
+    @torch.no_grad()
+    def visual_readout(self, images):
+        """One four-view projected embedding per source, plus the global pair for diagnostics."""
+        views = BiMC.multiscale_views(images.to(self.device))
+        a, b, c, d = [F.normalize(self.extract_img_feature(v).float(), dim=-1) for v in views]
+        return F.normalize(a + b + c + d, dim=-1), a + b
 
     def parse_batch(self, batch):
         # NumPy-backed FSCIL datasets can yield int32 labels on Windows.  Keep

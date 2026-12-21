@@ -32,7 +32,7 @@ def _oas(cov, n):
 
 
 @torch.no_grad()
-def fit_prototype_statistics(features, columns, means, text, metric):
+def fit_prototype_statistics(features, columns, means, text, metric, *, joint=False):
     """Pool all independent Base images. Keep only class means and second moments.
 
     Use the shared linear metric *before* final unit normalization. The small
@@ -48,6 +48,8 @@ def fit_prototype_statistics(features, columns, means, text, metric):
     m = metric["matrix"].cpu().double()
     residuals = features.cpu().double() - p[y]
     within = m.T @ (residuals.T @ residuals) @ m / (len(y) - c)
+    if joint:
+        return fit_base_prior(p, counts, text, within, metric)
     a = _semantic_weights(text.cpu())
     errors = (p - a @ p) @ m
     # The reference is itself estimated. Subtract image noise on both
@@ -203,3 +205,95 @@ def fit_competition_scale(centers, n_base, features, labels, positives, max_temp
     if not fitted.success or not fitted.fun < temp.fun:
         return 1.0
     return math.exp(float(fitted.x[0]))
+
+
+@torch.no_grad()
+def fit_base_prior(means, counts, text, within, metric):
+    """Fit class covariance on ALL Base means at once. No held-out or relabeled classes.
+
+    In class space the covariance is a mixture of the text Gram and identity.
+    Match its trace-normalized, centered Gram to that of the visual means,
+    subtracting the finite-sample noise of the Base means first. In feature
+    space estimate the residual covariance by generalized least squares.
+    """
+    p, w, t = (x.detach().cpu().double() for x in (means, within, text))
+    t = F.normalize(t, dim=1)
+    n = counts.detach().cpu().double().reshape(-1)
+    c = len(p)
+    if c < 1 or len(t) != c or len(n) != c or not torch.isfinite(n).all() or (n < 1).any():
+        raise ValueError("Invalid Base classes or counts in semantic covariance.")
+    if c == 1:
+        # There is no between-class contrast. Do not infer a text relation.
+        return dict(means=p.float(), within=w.float(), between=w.float(), semantic_mix=0.)
+    m = metric["matrix"].cpu().double()
+    eye = torch.eye(c, dtype=p.dtype)
+    h = eye - 1 / c
+    x = (p - p.mean(0)) @ m
+    k = t @ t.T
+    observed = x @ x.T - w.trace() * (h / n) @ h
+    contrast = h @ k @ h
+    isotropic = h / (c - 1)
+    slope = contrast / contrast.trace().clamp_min(1e-12) - isotropic
+    mix = 0.
+    if observed.trace() > 0 and contrast.trace() > 1e-12 and slope.square().sum() > 1e-12:
+        frac = (((observed / observed.trace() - isotropic) * slope).sum()
+                / slope.square().sum()).clamp(0., 1.)
+        # Undo the trace normalization and leave a numerical ridge for duplicate prompts.
+        mix = float(frac * (c - 1) / (frac * (c - 1) + (1 - frac) * contrast.trace()))
+        mix = min(mix, 1. - math.sqrt(torch.finfo(torch.float32).eps))
+    precision = torch.cholesky_inverse(torch.linalg.cholesky(mix * k + (1 - mix) * eye))
+    u = precision.sum(1)
+    restricted = precision - torch.outer(u, u) / u.sum()
+    covariance = (x.T @ restricted @ x - (restricted.diag() / n).sum() * w) / (c - 1)
+    values, vectors = torch.linalg.eigh((covariance + covariance.T) * .5)
+    between = _oas((vectors * values.clamp_min(0)) @ vectors.T, c - 1)
+    return dict(means=p.float(), within=w.float(), between=between.float(), semantic_mix=mix)
+
+
+class ConditionalVisualMap:
+    """Compile the fixed Base prior once per real session, then refresh only observed means."""
+
+    @torch.no_grad()
+    def __init__(self, base_text, text, stats, metric):
+        t = F.normalize(base_text.detach().cpu().double(), dim=1)
+        novel = F.normalize(text.detach().cpu().double(), dim=1)
+        a = stats["semantic_mix"]
+        k = a * (t @ t.T) + (1 - a) * torch.eye(len(t), dtype=t.dtype)
+        cross = a * (novel @ t.T)
+        inv = torch.cholesky_inverse(torch.linalg.cholesky(k))
+        weights = cross @ inv
+        u = inv.sum(1)
+        remainder = 1. - weights.sum(1)
+        # Unknown constant mean: affine prediction and its kriging variance.
+        variance = 1. - (weights * cross).sum(1) + remainder.square() / u.sum()
+        weights = weights + torch.outer(remainder, u / u.sum())
+        self.prior = (weights @ stats["means"].cpu().double()).to(text.device, torch.float32)
+        self.variance = variance.to(self.prior).clamp_min(0.)
+        b = stats["between"].cpu().double()
+        w = stats["within"].cpu().double()
+        m = metric["matrix"].cpu().double()
+        # With no measurable between-class signal, an unconditional prior
+        # would map all novel classes to the same point. Retain the observations.
+        if not torch.count_nonzero(b):
+            w = torch.zeros_like(w)
+        # Simultaneously diagonalize B and W in the range of B+W; preserve
+        # the observation in their joint nullspace. No per-image matrix inverse.
+        vals, vecs = torch.linalg.eigh(b + w)
+        keep = vals > vals.max().clamp_min(0) * torch.finfo(torch.float32).eps
+        white = vecs[:, keep] / vals[keep].sqrt()
+        d, rot = torch.linalg.eigh(white.T @ w @ white)
+        q = white @ rot
+        self.noise = d.clamp(0., 1.).to(self.prior)
+        self.left = (m @ q).to(self.prior)
+        self.right = torch.linalg.solve(m.T, (q.T @ (w+b)).T).T.to(self.prior)
+
+    def __call__(self, means, counts, rows):
+        n = counts.to(means).reshape(-1, 1)
+        if (len(means) != len(n) or len(rows) != len(n) or not torch.isfinite(n).all()
+                or (n < 1).any() or (n != n.round()).any()):
+            raise ValueError("One positive original-image count per conditional node required.")
+        ratio = self.noise / (self.noise + (1 - self.noise) * n * self.variance[rows, None]).clamp_min(1e-12)
+        nodes = means - (((means - self.prior[rows]) @ self.left) * ratio) @ self.right
+        if not torch.isfinite(nodes).all() or (nodes.norm(dim=1) < 1e-8).any():
+            raise FloatingPointError("Degenerate semantic conditional visual estimate.")
+        return F.normalize(nodes, dim=1)

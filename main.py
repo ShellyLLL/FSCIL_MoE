@@ -126,6 +126,7 @@ def extend_cfg(cfg):
     cfg.TRAINER.BiMC.PCDMOE.META_INNER_LR = 0.1
     cfg.TRAINER.BiMC.PCDMOE.META_OUTER_LR = 0.0003
     cfg.TRAINER.BiMC.PCDMOE.META_INNER_STEPS = 1
+    # Kept for serialized legacy policy equality only. Unused in v11.
     cfg.TRAINER.BiMC.PCDMOE.META_OLD_QUERY_WEIGHT = 1.0
     cfg.TRAINER.BiMC.PCDMOE.RD_CALIBRATION_FOLDS = 0
     cfg.TRAINER.BiMC.PCDMOE.RD_MAX_FALSE_TRIGGER_RATE = 0.1

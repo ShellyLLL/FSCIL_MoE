@@ -381,6 +381,14 @@ class SessionLifecycleTests(unittest.TestCase):
             model.inference_text_feature = lambda names, template, first: (
                 F.normalize(torch.ones(len(names), 8) + .1 * torch.eye(8)[first:first+len(names)], dim=1), None)
             base_state["base_metric"] = dict(matrix=torch.eye(8), center=torch.zeros(8))
+            # TinyCLIP consumes vectors. Exercise the real source-exclusive path
+            # using four identity views and the same deployment schema.
+            model.multiscale_views = lambda x: (x, x, x, x)
+            base_state["deployment"] = dict(
+                base_metric=base_state["base_metric"], visual_relation_weight=torch.eye(8),
+                image_proto=base_state["image_proto"], score_centers=base_state["image_proto"],
+                statistics=dict(means=base_state["image_proto"], between=torch.eye(8),
+                                within=torch.eye(8), semantic_mix=0.))
         novel_a = make_batch(1, torch.tensor([0.,1.,0.,0.,0.,0.,0.,0.]), 20)
         novel_b = make_batch(2, torch.tensor([0.,0.,1.,0.,0.,0.,0.,0.]), 30)
         result = runner.train_incremental_task(
@@ -444,6 +452,12 @@ class SessionLifecycleTests(unittest.TestCase):
         model.plan_layer_expansion = expand_from_generation_two.__get__(model, BiMC)
         novel_c = make_batch(3, torch.tensor([0.,0.,0.,1.,0.,0.,0.,0.]), 40)
         novel_d = make_batch(4, torch.tensor([0.,0.,0.,0.,1.,0.,0.,0.]), 50)
+        if use_relation:
+            # The session loop publishes scoring rows between training calls.
+            first = result["task_state"]
+            first["deployment"] = dict(image_proto=first["image_proto"],
+                                       estimated_proto=first["image_proto"],
+                                       score_centers=first["image_proto"])
         result2 = runner.train_incremental_task(
             2, [novel_c, novel_d], [novel_c, novel_d], [3,4],
             ["novel_c", "novel_d"], [base_state, result["task_state"]],

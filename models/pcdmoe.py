@@ -92,49 +92,29 @@ def pool_source_views(features):
     return F.normalize(F.normalize(features.float(),dim=-1).mean(1),dim=-1)
 
 
-def _episode_logits(tail, parameters, prefix, support_prefix, base_bank, class_ids, metric=None,
-                    prior=None, alpha=0.0, relation_graph=None, relation_weight=None):
+def _base_logits(tail, parameters, prefix, centers, metric, direction):
+    """Both optimization steps classify ordinary images against identical Base rows."""
     current = dict(tail.named_parameters())
     weights = {name: value.to(current[name].dtype) for name, value in parameters.items()}
-    if prefix is support_prefix:
-        # Share the canonical forward between the differentiable query and
-        # the detached Support. Only the additional views need another pass.
-        canonical = prefix[:, 0] if prefix.ndim == 4 else prefix
-        raw = functional_call(tail, weights, (canonical,)).float()
-        features = F.normalize(raw, dim=-1)
-        support = features.detach()
-        if prefix.ndim == 4:
-            with torch.no_grad():
-                views = [raw.detach()] + [functional_call(tail, weights, (view,))
-                                     for view in prefix[:, 1:].unbind(1)]
-                support = F.normalize(pool_source_views(torch.stack(views, dim=1)), dim=-1)
-    else:
-        with torch.no_grad():
-            support = F.normalize(functional_call(tail, weights, (support_prefix,)).float(), dim=-1)
-        features = F.normalize(functional_call(tail, weights, (prefix,)).float(), dim=-1)
-    novel = F.normalize(support.reshape(class_ids.numel(), -1, support.size(-1)).mean(1), dim=-1)
-    # Only the pseudo-novel classes replace the matching deployed Base slots.
-    if prior is not None:
-        novel = F.normalize((1 - alpha) * novel + alpha * prior, dim=-1)
-    bank = base_bank.index_copy(0, class_ids, novel.detach())
-    if relation_graph is not None:
-        bank = transfer_visual_prototypes(bank, relation_graph, relation_weight, metric)
-    return 100.0 * (metric_unit(features, metric) @ metric_unit(bank, metric).T)
+    features = functional_call(tail, weights, (prefix,)).float()
+    return 100. * deployment_unit(metric_unit(features, metric), direction) @ centers.T
 
 
 def fit_expert_template(visual, block_id, adapter, support, query, bank, *,
-                        shot, way, episodes, inner_lr, outer_lr, seed, metric=None,
-                        inner_steps=1, old_query_weight=1.0, semantic=None, visual_prior=None,
-                        alpha=0.0, temperature=0.07, top_k=5,
-                        relation_graph=None, relation_weight=None):
-    """FOMAML on untouched Base sources, using the deployed tail and one virtual expert."""
+                        batch_size, episodes, inner_lr, outer_lr, seed, metric=None,
+                        inner_steps=1, relation_graph=None, relation_weight=None):
+    """First-order adaptation across independent Base minibatches, with fixed labels."""
     if (relation_graph is None) != (relation_weight is None):
         raise ValueError("Meta-training requires both the graph and its frozen transformation.")
-    if (not 1 <= way <= bank.size(0) or support.size(1) < shot
-            or episodes < 1 or inner_steps < 1 or old_query_weight < 0
-            or not all(math.isfinite(v) for v in (inner_lr, outer_lr, old_query_weight))
-            or support.size(0) != bank.size(0) or query.size(0) != bank.size(0)):
-        raise ValueError("Meta-episode shot/way exceed the independent Base pools.")
+    if (min(batch_size, episodes, inner_steps, len(bank), support.size(1), query.size(1)) < 1
+            or not all(math.isfinite(v) and v > 0 for v in (inner_lr, outer_lr))
+            or support.size(0) != len(bank) or query.size(0) != len(bank)):
+        raise ValueError("Template learning requires two nonempty, aligned Base pools.")
+    with torch.no_grad():
+        aligned = (transfer_visual_prototypes(bank, relation_graph, relation_weight, metric)
+                   if relation_graph is not None else bank)
+        direction = base_visual_direction(bank, metric)
+        centers = deployment_unit(metric_unit(aligned, metric), direction).detach()
     generator = torch.Generator().manual_seed(seed)
     tail = VisualTail(visual)
     expert_id = adapter.add_expert(1, anchor_expert_id=0)
@@ -148,59 +128,33 @@ def fit_expert_template(visual, block_id, adapter, support, query, bank, *,
         }
         optimizer = torch.optim.AdamW(list(template.values()), lr=outer_lr, weight_decay=0.0)
         query_accuracies = []
+
+        def sample(pool):
+            # Random images, no class partition and no dependence on incremental way or shot.
+            size = pool.size(1)
+            rows = torch.randperm(len(pool) * size, generator=generator)[:batch_size]
+            labels = rows // size
+            return pool[labels, rows % size].to(bank.device), labels.to(bank.device)
+
         for _ in range(episodes):
-            indices = torch.randperm(bank.size(0), generator=generator)[:way].to(bank.device)
-            prior = None
-            if semantic is not None:
-                available = torch.ones(bank.size(0), device=bank.device, dtype=torch.bool)
-                available[indices] = False
-                candidates = available.nonzero(as_tuple=False).flatten()
-                if candidates.numel() < 1 or visual_prior is None:
-                    raise ValueError("Meta calibration requires eligible Base visual priors.")
-                similarity = semantic[indices] @ semantic[candidates].T
-                neighbors = torch.argsort(similarity, dim=1, descending=True, stable=True)[:, :min(top_k, len(candidates))]
-                weights = F.softmax(similarity.gather(1, neighbors) / temperature, dim=1)
-                prior = F.normalize((weights[..., None] * visual_prior[candidates[neighbors]]).sum(1), dim=-1)
-            support_rows = torch.randperm(support.size(1), generator=generator)[:shot]
-            selected_support = support[indices.cpu()[:, None], support_rows].flatten(0, 1).to(bank.device)
-            query_row = int(torch.randint(query.size(1), (1,), generator=generator))
-            selected_query = query[indices.cpu(), query_row].to(bank.device)
             fast = {name: value.detach().clone().requires_grad_(True) for name, value in template.items()}
-            support_targets = indices.repeat_interleave(shot)
             for _ in range(inner_steps):
-                # Deployment classifies one query view against complete pooled
-                # Support prototypes. Do the same here; only Query needs gradients.
-                logits = _episode_logits(tail, fast, selected_support, selected_support,
-                                         bank, indices, metric, prior, alpha, relation_graph, relation_weight)
-                inner_grads = torch.autograd.grad(F.cross_entropy(logits, support_targets), tuple(fast.values()))
-                fast = {
-                    name: (value - inner_lr * grad).detach().requires_grad_(True)
-                    for (name, value), grad in zip(fast.items(), inner_grads)
-                }
-            remaining = torch.ones(bank.size(0), device=bank.device, dtype=torch.bool)
-            remaining[indices] = False
-            old_ids = remaining.nonzero(as_tuple=False).flatten()
-            if old_query_weight > 0 and old_ids.numel():
-                permutation = torch.randperm(old_ids.numel(), generator=generator)[:way].to(old_ids.device)
-                old_ids = old_ids[permutation]
-                old_prefix = query[old_ids.cpu(), query_row].to(bank.device)
-                selected_query = torch.cat((selected_query, old_prefix))
-            # All outer queries use the same fast weights and Support bank.
-            outer_logits = _episode_logits(tail, fast, selected_query, selected_support,
-                                           bank, indices, metric, prior, alpha, relation_graph, relation_weight)
-            logits = outer_logits[:way]
-            objective = F.cross_entropy(logits, indices)
-            if old_query_weight > 0 and old_ids.numel():
-                old_loss = F.cross_entropy(outer_logits[way:], old_ids)
-                objective = (objective + old_query_weight * old_loss) / (1 + old_query_weight)
+                inputs, targets = sample(support)
+                logits = _base_logits(tail, fast, inputs, centers, metric, direction)
+                grads = torch.autograd.grad(F.cross_entropy(logits, targets), tuple(fast.values()))
+                fast = {name: (value - inner_lr * grad).detach().requires_grad_(True)
+                        for (name, value), grad in zip(fast.items(), grads)}
+            inputs, targets = sample(query)
+            logits = _base_logits(tail, fast, inputs, centers, metric, direction)
+            objective = F.cross_entropy(logits, targets)
             outer_grads = torch.autograd.grad(objective, tuple(fast.values()))
             optimizer.zero_grad(set_to_none=True)
             for value, grad in zip(template.values(), outer_grads):
                 value.grad = grad.detach()
             norm = torch.nn.utils.clip_grad_norm_(list(template.values()), 1.0, error_if_nonfinite=True)
             optimizer.step()
-            query_accuracies.append(float(logits.detach().argmax(1).eq(indices).float().mean()))
-        print(f"=> [FOMAML][B{block_id}] episodes={episodes} shot={shot} "
+            query_accuracies.append(float(logits.detach().argmax(1).eq(targets).float().mean()))
+        print(f"=> [FOMAML][B{block_id}] fixed_base_classes={len(bank)} updates={episodes} "
               f"query_acc={100 * sum(query_accuracies) / episodes:.2f} last_grad_norm={float(norm):.6g}")
         return {name[len(prefix_name):]: value.detach().cpu() for name, value in template.items()}
     finally:
@@ -369,8 +323,8 @@ def transfer_visual_prototypes(visual, graph, weight, metric=None, *, start=0):
     nodes = F.normalize(visual.float(), dim=-1)
     # The common component dominates a dense cosine graph of fine-grained
     # classes. Propagate only between-class variation through the graph.
-    message = graph[start:] @ (nodes - nodes.mean(dim=0, keepdim=True))
-    return _bounded_relation(nodes[start:], message, weight, metric)
+    message = graph[start:] @ (nodes - nodes.mean(dim=-2, keepdim=True))
+    return _bounded_relation(nodes[..., start:, :], message, weight, metric)
 
 
 def replaced_graph_rows(visual, graph, weight, metric, rows, replacements):

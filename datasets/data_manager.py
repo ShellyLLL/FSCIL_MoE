@@ -241,7 +241,7 @@ class DatasetManager:
 
 
     def build_base_semantic_validation_split(self, support_shot=5, query_shot=5):
-        """Create deterministic, source-disjoint pseudo-incremental Base Support/Query."""
+        """Reserve deterministic, source-disjoint image pools for every Base class."""
         if self.support_manifest is None:
             raise RuntimeError("Base semantic validation requires the fixed support manifest.")
         support_shot, query_shot = int(support_shot), int(query_shot)
@@ -281,7 +281,7 @@ class DatasetManager:
                 "support_source_ids": support_ids, "query_source_ids": query_ids}
 
     def get_base_training_dataloader(self, source_ids):
-        """Augmented Base optimizer loader excluding pseudo-incremental validation sources."""
+        """Augmented Base optimizer loader excluding reserved Base images."""
         source_ids = np.asarray(source_ids, dtype=np.int64).reshape(-1)
         if (source_ids.size == 0 or np.unique(source_ids).size != source_ids.size
                 or np.any(source_ids < 0) or np.any(source_ids >= len(self.train_targets))):
