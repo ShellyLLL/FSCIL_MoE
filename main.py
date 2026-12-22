@@ -224,6 +224,8 @@ def main():
     parser.add_argument('--train_cfg', type=str, required=True, help="Path to the training configuration file")
     parser.add_argument('--resume', type=str, default='', help='Session checkpoint to resume from')
     replay = parser.add_mutually_exclusive_group()
+    replay.add_argument('--replay_v11', metavar='DIR',
+                        help='Compare frozen v11 with v12 prototype calibration on the same encoders')
     replay.add_argument('--replay_v9', metavar='DIR',
                         help='Fit the shared visual metric and compare with frozen v9, without retraining')
     replay.add_argument('--replay_v7', metavar='DIR',
@@ -240,10 +242,10 @@ def main():
         parser.error("--score_v3 requires --resume and evaluates only its saved session")
     if args.replay_v5 and (not args.resume or args.score_v3):
         parser.error("--replay_v5 requires --resume session_00.pth and excludes --score_v3")
-    if args.replay_v7 or args.replay_v9:
+    if args.replay_v7 or args.replay_v9 or args.replay_v11:
         if args.replay_v5 or args.score_v3 or args.resume:
             parser.error("Replay reads session_00.pth from DIR and excludes other resume options")
-        args.resume = str(Path(args.replay_v7 or args.replay_v9) / "session_00.pth")
+        args.resume = str(Path(args.replay_v7 or args.replay_v9 or args.replay_v11) / "session_00.pth")
     overrides = list(args.opts)
     if args.resume:
         overrides += ['TRAINER.BiMC.CHECKPOINT.RESUME', args.resume]
@@ -252,8 +254,10 @@ def main():
     if args.end_session >= 0:
         overrides += ['TRAINER.BiMC.END_SESSION', str(args.end_session)]
     cfg = setup_cfg(args.data_cfg, args.train_cfg, overrides)
+    options = dict(score_v3=args.score_v3, replay_v5=args.replay_v5, replay_v7=args.replay_v7,
+                   replay_v9=args.replay_v9, replay_v11=args.replay_v11)
     if not cfg.TRAINER.BiMC.CHECKPOINT.ENABLE:
-        run_training(cfg, score_v3=args.score_v3, replay_v5=args.replay_v5, replay_v7=args.replay_v7, replay_v9=args.replay_v9)
+        run_training(cfg, **options)
         return
     directory = Path(cfg.TRAINER.BiMC.CHECKPOINT.DIR)
     directory.mkdir(parents=True, exist_ok=True)
@@ -264,32 +268,32 @@ def main():
         print(f"=> DATASET.ROOT: {Path(cfg.DATASET.ROOT).resolve()}")
         print_args(cfg)
         try:
-            run_training(cfg, score_v3=args.score_v3, replay_v5=args.replay_v5, replay_v7=args.replay_v7, replay_v9=args.replay_v9)
+            run_training(cfg, **options)
         except Exception:
             traceback.print_exc(file=log)
             raise
 
 
-def run_training(cfg, *, score_v3=False, replay_v5=None, replay_v7=None, replay_v9=None):
+def run_training(cfg, *, score_v3=False, replay_v5=None, replay_v7=None, replay_v9=None, replay_v11=None):
     set_seed(cfg.SEED)
     set_gpu(cfg.DEVICE.GPU_ID)
     
     from engine.engine import Runner
-    if replay_v7 or replay_v9:
-        directory = Path(replay_v7 or replay_v9)
-        version = 9 if replay_v9 else 7
+    if replay_v7 or replay_v9 or replay_v11:
+        directory = Path(replay_v7 or replay_v9 or replay_v11)
+        version = 11 if replay_v11 else 9 if replay_v9 else 7
         option = cfg.TRAINER.BiMC.PCDMOE
         if not (option.SEMANTIC_RELATION_TRANSFER and option.CONDITIONAL_PROTOTYPES
                 and option.VISUAL_READOUT == "multiscale"):
             raise ValueError("Replay requires the unified conditional prototype profile.")
         original = cfg.clone()
         original.defrost()
-        original.TRAINER.BiMC.PCDMOE.CONDITIONAL_PROTOTYPES = version == 9
+        original.TRAINER.BiMC.PCDMOE.CONDITIONAL_PROTOTYPES = version in (9, 11)
         original.TRAINER.BiMC.CHECKPOINT.ENABLE = False
         original.DATASET.SUPPORT_MANIFEST_AUTO_SAVE = False
         original.freeze()
         print(f"=> Read-only v{version} replay from {directory.resolve()}")
-        runner = Runner(original, replay_v9=version == 9)
+        runner = Runner(original, replay_v9=version == 9, replay_v11=version == 11)
         return runner.replay_checkpoints(directory, cfg, source_version=version)
     if replay_v5:
         option = cfg.TRAINER.BiMC.PCDMOE

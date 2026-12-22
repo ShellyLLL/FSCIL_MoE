@@ -8,16 +8,20 @@ PC-MoE 在冻结的 CLIP ViT-B/16 上学习残差专家。每轮先按层检测�
 |---|---|---|
 | 3.1 视觉表征 | models/clip/model.py、models/pcdmoe.py | B8–B11 全专家软路由，视觉与语义监督，视觉几何保持 |
 | 3.2 持续适应 | engine/engine.py、models/pcdmoe.py | 逐专家计算类内中位数，再取专家最小值。RD、FOMAML、独立训练与历史准入 |
-| 3.3 原型校准 | models/bimc.py、models/pcdmoe.py、models/prototype_statistics.py | 统一多尺度投影、类内白化、语义关系图及五样本校正 |
+| 3.3 原型校准 | models/bimc.py、models/pcdmoe.py、models/prototype_statistics.py、models/session_bank.py | 统一多尺度投影、类内白化、语义关系图及五样本校正 |
 | 3.4 全局分类 | Runner._deployment_classifier、Runner.inference_task_bilevel | 共享视觉度量，统一余弦分类 |
 
 ## 统一读出
 
-v11 让三个数据集共享训练目标与推理公式。FOMAML 只在固定的全 Base 分类器上使用两批原图互斥的训练样本。类别集合固定，内外循环都不替换任何原型。RD 按层检测，训练时只更新被触发的新增专家与对应路由列，保留历史准入检查。
+v12 让三个数据集共享训练目标与推理公式。FOMAML 只在固定的全 Base 分类器上使用两批原图互斥的训练样本。类别集合固定，内外循环都不替换任何原型。RD 按层检测，训练时只更新被触发的新增专家与对应路由列，保留历史准入检查。
 
 新增专家的当前样本监督和部署都用四视图。224 像素原图和恢复原尺寸的 160 像素中心裁剪各取原方向与水平翻转，归一化后求和再归一化。每张原图仅计一次。每次更新前重新计算该轮特征。对每张训练原图，排除其全部视图，连同其他当前类别收到的图消息一起重算。历史锚点增加正确类间隔保持约束。
 
 Base 的全部类均值、类内残差和文本相似度共同决定视觉先验。新类按真实原图数量和预测方差估计视觉节点，参加全体已见类的语义图传播。只新增本轮评分中心，历史行保持固定。文本用于训练和原型构建。最终按统一视觉余弦分数分类，不拟合 v10 的逐轮竞争尺度。
+
+v12 在专家创建前记录训练集上的全局分类结果。候选专家通过历史特征检查后，还须降低排除原图后的新类交叉熵，且新类与历史锚点各自的正确数都不能下降。匹配相同原图、相同标签和相同视图。历史间隔的参照只含本轮到来前的类别，更新后的间隔包含全部已见类。
+
+每轮冻结编码器后，利用当前真实支持图像和已保存的历史训练锚点，在语义图输出上估计三个所有新类共享的系数。即使所有层都复用也执行。只更新当前新增类别的评分方向，保护校准前已分类正确的历史训练锚点。若找不到满足条件的更新，保留初始方向。锚点保护不保证测试准确率。
 
 ## 运行
 
@@ -25,9 +29,9 @@ Base 的全部类均值、类内残差和文本相似度共同决定视觉先验
 
 | 数据集 | Base 类别 | 增量协议 | DATASET.ROOT 下的路径 | 检查点目录（在 checkpoints 下） |
 |---|---:|---|---|---|
-| CUB200 | 100 | 10 轮 × 10 类 × 5 张 | CUB_200_2011/images.txt | pcmoe_cub200_relation_v11 |
-| CIFAR100 | 60 | 8 轮 × 5 类 × 5 张 | cifar-100-python/train | pcmoe_cifar100_relation_v11 |
-| MiniImageNet | 60 | 8 轮 × 5 类 × 5 张 | miniimagenet/images 和 miniimagenet/split 下的 train.csv、test.csv | pcmoe_miniimagenet_relation_v11 |
+| CUB200 | 100 | 10 轮 × 10 类 × 5 张 | CUB_200_2011/images.txt | pcmoe_cub200_relation_v12 |
+| CIFAR100 | 60 | 8 轮 × 5 类 × 5 张 | cifar-100-python/train | pcmoe_cifar100_relation_v12 |
+| MiniImageNet | 60 | 8 轮 × 5 类 × 5 张 | miniimagenet/images 和 miniimagenet/split 下的 train.csv、test.csv | pcmoe_miniimagenet_relation_v12 |
 
 ~~~sh
 python main.py --data_cfg configs/datasets/cub200.yaml --train_cfg configs/trainers/pcdmoe_cub200_5shot.yaml
@@ -41,15 +45,18 @@ python main.py --data_cfg configs/datasets/miniimagenet.yaml --train_cfg configs
 
 ## 检查点与评估
 
-复用 v10 回放所用的三份 v9 Base，按 CIFAR100、MiniImageNet、CUB200 顺序重训增量阶段。两个参数为公共数据目录和 GPU 编号。
+使用与 v11 相同的训练图像、清单、类别顺序和预处理。按 CIFAR100、MiniImageNet、CUB200 顺序运行。第三个参数选择模式，第四个参数可指定单个数据集 `cifar100`、`miniimagenet` 或 `cub200`。
 
 ~~~sh
-bash scripts/train_v11.sh /data/lx/fscil/data 0
+# 只读对照，单独验证原型校准
+bash scripts/train_v12.sh /data/lx/fscil/data 0 replay
+# 完整增量实验，从 v11 的 Session 0 开始
+bash scripts/train_v12.sh /data/lx/fscil/data 0
 ~~~
 
-- 默认读取各数据集的 `checkpoints/pcmoe_DATASET_relation_v9/session_00.pth`。保留 Base 编码器、RD 与评分中心，更新统计量，丢弃旧模板，使用 Base 训练图像重新训练 FOMAML。查看 [Base-Templates] 和 [Base-Check]。脚本拒绝覆盖已有 v11 检查点。
-- 没有旧检查点时，可在命令末尾加 `scratch`，或直接运行上面的单项训练命令。单项迁移时在配置参数后添加 `--resume` 和对应的 v9 或 v10 Base 文件。原版本的增量文件不能跨版本续训。
-- v11 中断后，对应单项命令可追加 `--resume` 和最后完成的 v11 检查点，再追加路径与设备覆盖。历史脚本 scripts/replay_v9.sh 只用于冻结编码器对照 v9 与 v10，无法验证 v11 的训练改动。
+- `replay` 逐轮加载 `checkpoints/pcmoe_DATASET_relation_v11/session_XX.pth`，要求所有轮次齐全。冻结每轮原编码器，使用训练图像构建新中心，同次评估复算原分数。保存曲线与复算曲线不一致时会报错。仅写 v12 日志，无法验证新的专家准入。
+- 默认模式 `v11` 只需各数据集的 `session_00.pth`。保留 Base 编码器、RD、评分中心、统计量和 FOMAML 模板。查看 [Base-Check]，然后从第一轮重训全部增量。v11 增量文件只支持回放。
+- 无旧检查点时可选 `scratch` 重训 Base。脚本拒绝覆盖已有 v12 检查点。续跑使用上方单项命令，添加 `--resume` 和最后完成的 v12 文件，再追加路径与设备覆盖。
 
 ### 结果判读
 
@@ -58,8 +65,13 @@ bash scripts/train_v11.sh /data/lx/fscil/data 0
 | [FOMAML] | fixed_base_classes 为全体 Base 类数，query_acc 为外层训练批次精度 |
 | [Global-Training] | 当前训练的类别数、视图数和原图排除策略，仅在触发训练时出现 |
 | [Prototype-Competition] | base_only_acc 为基类内部精度，base_to_incremental、new_to_base、new_to_prior_incremental 为相应的误分数 |
-| [Paired][v11]、[Paired-PD][v11] | 实测曲线、AA、PD、最终基类和按图像加权的增量类准确率 |
-| [V11-Goals] | 只在完整训练结束后报告目标差距和基类退化，独立于 CUB 的旧基线对照 |
+| [Paired][v12]、[Paired-PD][v12] | 实测曲线、AA、PD、最终基类和按图像加权的增量类准确率 |
+| [Admission-Competition] | 每个候选通过特征检查后，比较加入前后的新类交叉熵、新类正确数、历史锚点正确数 |
+| [Visual-Calibration] | 校准前后训练交叉熵、正确数、受保护锚点数、是否实际写入新方向 |
+| [Replay][v11]、[Replay][v12] | 同一套 v11 编码器上复现旧曲线并对比原型校准收益 |
+| [Paired][v11] | 完整训练中，用 v12 编码器和未校准的评分行得到的对照，不能当成历史 v11 实验 |
+| [Archived-v11] | 与历史三份完整 v11 日志相比，末轮总精度、基类精度和 PD 的变化，PD 差值为负表示下降 |
+| [V12-Goals] | 只在完整训练结束后报告目标差距和基类退化，独立于 CUB 的旧基线对照 |
 
 CIFAR100 要求初始精度至少 90.80、最终至少 81.80、PD 至多 9。MiniImageNet 对应 97.37、92.37、5。CUB200 对照历史完整 v8 最终精度 77.65。同轮另报最终基类精度相对 CIFAR100、MiniImageNet 的 v9 和 CUB200 的 v8 的变化。即便 PD 达标也要检查基类退化。上述比较都不参与训练、分类或选模。
 

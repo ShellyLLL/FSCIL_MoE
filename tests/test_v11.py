@@ -165,12 +165,12 @@ class JointReadoutTests(unittest.TestCase):
     def test_goal_reporting_flags_lower_start_and_separates_base_regression(self):
         from contextlib import redirect_stdout
         from io import StringIO
-        from utils.evaluator import report_v11_goals
+        from utils.evaluator import report_fscil_goals
         out = StringIO()
         with redirect_stdout(out):
-            report_v11_goals("CIFAR100", [86.] * 8 + [79.], 84.45)
-            report_v11_goals("MiniImagenet", [97.37] * 8 + [92.37], 95.67)
-            report_v11_goals("CUB200", [87.57] * 10 + [77.24], 82.16)
+            report_fscil_goals("CIFAR100", [86.] * 8 + [79.], 84.45)
+            report_fscil_goals("MiniImagenet", [97.37] * 8 + [92.37], 95.67)
+            report_fscil_goals("CUB200", [87.57] * 10 + [77.24], 82.16)
         lines = out.getvalue().splitlines()
         self.assertIn("missed=final,S0 ", lines[0])
         self.assertIn("base_regression=True", lines[0])

@@ -215,7 +215,7 @@ class AccuracyEvaluator:
         return confusion_mat
 
 
-def report_v11_goals(dataset, curve, final_base):
+def report_fscil_goals(dataset, curve, final_base, *, version=11):
     """Post-run comparisons only. Never feed the results back into training or scoring."""
     name = dataset.lower()
     # Sessions including Base, minimum final, reference S0, maximum PD, previous final Base.
@@ -233,7 +233,16 @@ def report_v11_goals(dataset, curve, final_base):
         missed.append("S0")
     if limit is not None and pd > limit:
         missed.append("PD")
-    print(f"=> [V11-Goals] dataset={dataset} S0={curve[0]:.2f} final={curve[-1]:.2f} "
+    if version == 12:
+        # Archived complete runs, distinct from the paired same-encoder diagnostics.
+        previous_final, previous_base, previous_pd = {
+            "cifar100": (71.85, 86.98, 18.95),
+            "miniimagenet": (90.30, 95.40, 7.07),
+            "cub200": (77.24, 84.95, 10.33),
+        }[name]
+        print(f"=> [Archived-v11] dataset={dataset} final_delta_pp={curve[-1]-previous_final:+.2f} "
+              f"base_delta_pp={final_base-previous_base:+.2f} pd_delta_pp={pd-previous_pd:+.2f}")
+    print(f"=> [V{version}-Goals] dataset={dataset} S0={curve[0]:.2f} final={curve[-1]:.2f} "
           f"target_final={minimum:.2f} PD={pd:.2f} AA={np.mean(curve):.3f} "
           f"missed={','.join(missed) or 'none'} final_base={final_base:.2f} "
           f"base_delta_pp={final_base-reference:+.2f} base_regression={final_base < reference}")

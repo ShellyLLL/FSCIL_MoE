@@ -156,7 +156,7 @@ class PCDMoETests(unittest.TestCase):
 
 
 class AdmissionTests(unittest.TestCase):
-    def run_gate(self, required_bias_reduction):
+    def run_gate(self, required_bias_reduction, competition=None):
         from engine.engine import Runner
 
         adapter = VisualMoEAdapter(8, num_experts=2, reduction=2, descriptor_dim=2)
@@ -178,10 +178,24 @@ class AdmissionTests(unittest.TestCase):
             _base_reference_feature_diagnostics=base_check,
             _historical_feature_anchor_diagnostics=lambda _: {"available": True, "within_target": True},
         )
-        result = Runner._admit_incremental_expert(runner, 0, adapter, [{}])
+        result = Runner._admit_incremental_expert(runner, 0, adapter, [{}], competition=competition)
         for name, value in old.items():
             self.assertTrue(torch.equal(adapter.router.state_dict()[name], value))
         return result, adapter.num_experts
+
+    def test_global_competition_can_veto_a_feature_safe_candidate(self):
+        before = dict(support_ce=1., support_correct=12, anchor_correct=90)
+        for after in [before, dict(before, support_ce=.9, support_correct=11),
+                      dict(before, support_ce=.9, anchor_correct=89)]:
+            result, count = self.run_gate(0, (before, lambda: after))
+            self.assertFalse(result["accepted"])
+            self.assertEqual(len(result["trials"]), 5)
+            self.assertEqual(count, 2)
+        attempts = iter([before, dict(before, support_ce=.9)])
+        result, count = self.run_gate(0, (before, lambda: next(attempts)))
+        self.assertTrue(result["accepted"])
+        self.assertEqual(result["trials"][-1]["bias_reduction"], .7)
+        self.assertEqual(count, 3)
 
     def test_attenuates_only_new_router_column(self):
         result, number = self.run_gate(required_bias_reduction=0.6)
@@ -349,7 +363,7 @@ class RDCalibrationTests(unittest.TestCase):
                 self.assertEqual(policy["session_statistic"], "max_class_min_historical_rd_median_z")
                 self.assertEqual(policy["expert_initialization"], "base_fomaml_layer_template")
                 self.assertEqual(policy["rd_validation"], "source_exclusive_base_support_class_medians")
-                self.assertEqual(policy["semantic_relation_transfer"]["version"], 11)
+                self.assertEqual(policy["semantic_relation_transfer"]["version"], 12)
                 runner.cfg.defrost()
                 runner.cfg.TRAINER.BiMC.PCDMOE.VISUAL_READOUT = "legacy"
                 self.assertEqual(runner._expansion_policy()["semantic_relation_transfer"]["version"], 5)

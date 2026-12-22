@@ -246,7 +246,7 @@ class ReadoutTests(TestCase):
         with self.assertRaisesRegex(ValueError, "conditional prototype"):
             self.runner._validate_deployment(self.base, 0)
 
-    def test_v11_keeps_exact_v7_base_and_all_earlier_scoring_rows(self):
+    def test_v12_keeps_exact_v7_base_and_all_earlier_scoring_rows(self):
         from models.pcdmoe import deployment_unit
         from utils.evaluator import AccuracyEvaluator
         r = self.runner
@@ -272,6 +272,7 @@ class ReadoutTests(TestCase):
         r.evaluator = AccuracyEvaluator(groups)
         session = r.inference_task_bilevel(0, restored)["relation_diagnostics"]
         self.assertEqual(session["v7_acc"], session["v11_acc"])
+        self.assertEqual(session["v11_acc"], session["v12_acc"])
         states = [base]
         manifest = r.data_manager.get_support_manifest()
         r.data_manager.get_support_manifest = lambda: manifest
@@ -337,6 +338,63 @@ class ReadoutTests(TestCase):
             expected.append(transfer_visual_prototypes(modified, graph, weight, metric)[row])
         got = replaced_graph_rows(nodes, graph, weight, metric, rows, excluded)
         torch.testing.assert_close(got, torch.stack(expected))
+
+    def test_v11_frozen_replay_preserves_sources_and_scores(self):
+        import copy
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from utils.evaluator import AccuracyEvaluator
+
+        r = self.runner
+        r._reading_v11 = True
+        groups = [[9, 2], [4]]
+        r.data_manager.class_index_in_task = groups
+        r.data_manager.num_tasks = 2
+        r.evaluator = AccuracyEvaluator(groups)
+        b = r._deployment_classifier([self.base])
+        a0 = r.inference_task_bilevel(0, b)["mean_acc"]
+        batch = dict(image=torch.eye(4)[2:], label=torch.tensor([4, 4]), source_id=torch.tensor([6, 7]))
+        inc = dict(class_ids=torch.tensor([4]), text_features=torch.eye(4)[2:3],
+                   image_proto=torch.eye(4)[2:3], support_count=torch.tensor([2]),
+                   final_feature_anchors=dict(labels=batch["label"], source_ids=batch["source_id"]))
+        test = {key: torch.cat((self.data[key], batch[key])) for key in ("image", "label")}
+        r.data_manager.get_dataloader.side_effect = lambda i, source, **kw: [
+            batch if source == "train" else (test if i else self.data)]
+        bank = r._deployment_classifier([self.base, inc])
+        a1 = r.inference_task_bilevel(1, bank)["mean_acc"]
+        cfg = r.cfg.clone()
+        r.cfg.defrost()
+        r.cfg.TRAINER.BiMC.CHECKPOINT.ENABLE = False
+        r.cfg.freeze()
+        r._resume_completed_session = 0
+        r._resume_state_dict_list = [copy.deepcopy(self.base)]
+        r.acc_list = [a0]
+
+        def load():
+            self.assertTrue(r._reading_v11)
+            r._validate_deployment(inc, 1)
+            r._resume_completed_session = 1
+            r._resume_state_dict_list = copy.deepcopy([self.base, inc])
+            r.acc_list = [a0, a1]
+
+        r._load_resume_checkpoint_if_requested = load
+        with TemporaryDirectory() as root, patch.object(r, "_fit_relation_space", side_effect=AssertionError):
+            path = Path(root) / "session_01.pth"
+            path.write_bytes(b"readonly")
+            scores = r.replay_checkpoints(Path(root), cfg, source_version=11)
+            self.assertEqual(path.read_bytes(), b"readonly")
+        self.assertEqual(scores[0], a0)
+        self.assertEqual(len(scores), 2)
+        self.assertNotIn("initial_centers", inc["deployment"])
+        restored = r._resume_state_dict_list[-1]
+        updated = restored["deployment"]
+        self.assertTrue(torch.equal(updated["initial_centers"], inc["deployment"]["score_centers"]))
+        self.assertTrue(torch.equal(updated["final_feature_anchors"]["final_features"], batch["image"]))
+        r._reading_v11 = False
+        r._validate_deployment(restored, 1)
+        updated["final_feature_anchors"]["source_ids"] = torch.tensor([7, 6])
+        with self.assertRaisesRegex(ValueError, "incremental training anchors"):
+            r._validate_deployment(restored, 1)
 
     def test_v9_replay_preserves_original_rows_and_rebuilds_only_incremental_anchors(self):
         import copy
