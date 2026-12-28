@@ -137,9 +137,13 @@ class SessionBank:
                     anchor_correct=int(anchors.argmax(1).eq(ay).sum()))
 
     @torch.no_grad()
-    def refine(self, bank, history, scale):
-        """Fit a single three-parameter correction across all current visual graph rows."""
-        old = self.old_centers
+    def refine(self, bank, history, scale, *, prompt_tangent=False, reference_rows=None):
+        """Fit one shared correction across all current visual graph rows."""
+        # A paired v12 replay has its own immutable scoring history, but
+        # uses exactly the same source-excluded nodes and training anchors.
+        old = self.old_centers if reference_rows is None else reference_rows.to(self.old_centers)
+        if old.shape != self.old_centers.shape:
+            raise ValueError("Incomplete paired scoring history.")
         current = bank["global_full"][len(old):]
         refs = [s["deployment"]["final_feature_anchors"] for s in history]
         anchors = torch.cat([a["final_features"].to(old) for a in refs])
@@ -149,8 +153,29 @@ class SessionBank:
             raise ValueError("Calibration requires training anchors from every historical class.")
         support = self.project(bank["support_features"])
         new_y = self._targets(bank["labels"])
+        direction = None
+        if prompt_tangent:
+            direction = prompt_contrast(self.text[:len(history[0]["class_ids"])],
+                                        self.text[len(old):], self.metric["matrix"], self.axis)
         return fit_visual_residual(old, current, bank["exclusive_centers"], support, new_y,
-                                   self.project(anchors), old_y, scale)
+                                   self.project(anchors), old_y, scale, direction=direction)
+
+
+@torch.no_grad()
+def prompt_contrast(base, incoming, matrix, axis):
+    """Transport centered CLIP supervision to the dual of the visual metric.
+
+    For a row image x the linear part of deployment is x M (I - aa').
+    Solve M (I - aa') d' = (t - mean(t_base))' before tangent projection.
+    Only training uses d. A common RMS preserves relative prompt strengths.
+    """
+    base, incoming, m, a = (v.detach().cpu().double() for v in (base, incoming, matrix, axis))
+    contrast = F.normalize(incoming, dim=1) - F.normalize(base, dim=1).mean(0)
+    transform = m - torch.outer(m @ a, a)
+    direction = torch.linalg.solve(transform, contrast.T).T
+    if not torch.isfinite(direction).all():
+        raise FloatingPointError("Non-finite prompt contrast.")
+    return direction / direction.square().sum(1).mean().sqrt().clamp_min(1e-12)
 
 
 def improves_admission(before, after):
@@ -160,7 +185,7 @@ def improves_admission(before, after):
             and after["anchor_correct"] >= before["anchor_correct"])
 
 
-def _tangent_basis(nodes, old, scale):
+def _tangent_basis(nodes, old, scale, direction=None):
     """History mean, historical contrast projection and local competing direction.
 
     The same equivariant map applies to full and source-excluded visual nodes.
@@ -173,15 +198,19 @@ def _tangent_basis(nodes, old, scale):
     projection = (nodes @ contrast) @ contrast.T
     rivals = (scale * (nodes @ old.T)).softmax(-1) @ old
     directions = torch.stack((mean.expand_as(nodes), projection, rivals), dim=-1)
+    if direction is not None:
+        if direction.shape != nodes.shape[1:] or not torch.isfinite(direction).all():
+            raise ValueError("Need one finite prompt direction per incoming center.")
+        directions = torch.cat((directions, direction.to(nodes).expand_as(nodes).unsqueeze(-1)), dim=-1)
     z = nodes.unsqueeze(-1)
     return directions - z * (directions * z).sum(-2, keepdim=True)
 
 
 @torch.no_grad()
-def fit_visual_residual(old, current, exclusive, support, new_y, anchors, old_y, scale):
+def fit_visual_residual(old, current, exclusive, support, new_y, anchors, old_y, scale, *, direction=None):
     """Class-balanced global CE with a spherical prior about the semantic graph.
 
-    Optimize three shared coefficients, never one free vector per image/class.
+    Optimize shared coefficients, never one free vector per image/class.
     Source i sees its own excluded graph for *all* incoming logits. Historical
     anchors use the complete graph. Only the complete, corrected rows persist.
     """
@@ -206,7 +235,7 @@ def fit_visual_residual(old, current, exclusive, support, new_y, anchors, old_y,
         raise ValueError("Calibration requires unit visual centers.")
     nodes = F.normalize(nodes, dim=-1)
     z, loo = nodes[0], nodes[1:]
-    basis = _tangent_basis(nodes, old, scale)
+    basis = _tangent_basis(nodes, old, scale, direction)
     # Scores = (q*z + (q*B) theta) / ||z + B theta||. Compile inner
     # products so every optimizer step is independent of the feature width.
     gram = basis.transpose(-2, -1) @ basis
@@ -256,7 +285,7 @@ def fit_visual_residual(old, current, exclusive, support, new_y, anchors, old_y,
 
     final = current
     safe, original_hits = published_hits(current, exclusive)
-    zero = torch.zeros(3, dtype=z.dtype)
+    zero = torch.zeros(basis.size(-1), dtype=z.dtype)
     start, support_start, initial = evaluate(zero)
     protected, hits = correct(initial)
     chosen, value, support_end, end_hits = zero, start, support_start, original_hits

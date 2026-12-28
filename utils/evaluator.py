@@ -215,7 +215,7 @@ class AccuracyEvaluator:
         return confusion_mat
 
 
-def report_fscil_goals(dataset, curve, final_base, *, version=11):
+def report_fscil_goals(dataset, curve, final_base, *, version=11, paired_base=None):
     """Post-run comparisons only. Never feed the results back into training or scoring."""
     name = dataset.lower()
     # Sessions including Base, minimum final, reference S0, maximum PD, previous final Base.
@@ -225,6 +225,11 @@ def report_fscil_goals(dataset, curve, final_base, *, version=11):
     if name not in targets or len(curve) != targets[name][0]:
         return
     _, minimum, initial, limit, reference = targets[name]
+    if version == 13 and name == "cub200":
+        # Preserve the current S0 and final Base as well as the v8 final, PD and AA.
+        initial, limit, reference = 87.57, 9.71, 84.95
+    if paired_base is not None:
+        reference = max(reference, paired_base)
     pd = round(curve[0] - curve[-1], 8)
     missed = []
     if curve[-1] < minimum:
@@ -233,7 +238,12 @@ def report_fscil_goals(dataset, curve, final_base, *, version=11):
         missed.append("S0")
     if limit is not None and pd > limit:
         missed.append("PD")
-    if version == 12:
+    if version == 13:
+        if final_base < reference:
+            missed.append("Base")
+        if name == "cub200" and round(float(np.mean(curve)), 8) < 80.26:
+            missed.append("AA")
+    if version in (12, 13):
         # Archived complete runs, distinct from the paired same-encoder diagnostics.
         previous_final, previous_base, previous_pd = {
             "cifar100": (71.85, 86.98, 18.95),

@@ -340,13 +340,22 @@ class ReadoutTests(TestCase):
         torch.testing.assert_close(got, torch.stack(expected))
 
     def test_v11_frozen_replay_preserves_sources_and_scores(self):
+        self._check_frozen_replay(11, 12)
+
+    def test_v13_replay_preserves_v11(self):
+        self._check_frozen_replay(11, 13)
+
+    def test_v13_replay_preserves_v12_and_starts_from_uncorrected_rows(self):
+        self._check_frozen_replay(12, 13)
+
+    def _check_frozen_replay(self, source_version, target_version):
         import copy
         from pathlib import Path
         from tempfile import TemporaryDirectory
         from utils.evaluator import AccuracyEvaluator
 
         r = self.runner
-        r._reading_v11 = True
+        r._reading_v11 = source_version == 11
         groups = [[9, 2], [4]]
         r.data_manager.class_index_in_task = groups
         r.data_manager.num_tasks = 2
@@ -361,8 +370,15 @@ class ReadoutTests(TestCase):
         r.data_manager.get_dataloader.side_effect = lambda i, source, **kw: [
             batch if source == "train" else (test if i else self.data)]
         bank = r._deployment_classifier([self.base, inc])
+        if source_version == 12:
+            # A distinct published reference catches accidental double correction.
+            inc["deployment"]["score_centers"] = -inc["deployment"]["initial_centers"]
+            bank = r._deployment_classifier([self.base, inc])
         a1 = r.inference_task_bilevel(1, bank)["mean_acc"]
         cfg = r.cfg.clone()
+        cfg.defrost()
+        cfg.TRAINER.BiMC.PCDMOE.PROMPT_TANGENT = target_version == 13
+        cfg.freeze()
         r.cfg.defrost()
         r.cfg.TRAINER.BiMC.CHECKPOINT.ENABLE = False
         r.cfg.freeze()
@@ -371,7 +387,7 @@ class ReadoutTests(TestCase):
         r.acc_list = [a0]
 
         def load():
-            self.assertTrue(r._reading_v11)
+            self.assertEqual(r._reading_v11, source_version == 11)
             r._validate_deployment(inc, 1)
             r._resume_completed_session = 1
             r._resume_state_dict_list = copy.deepcopy([self.base, inc])
@@ -381,14 +397,24 @@ class ReadoutTests(TestCase):
         with TemporaryDirectory() as root, patch.object(r, "_fit_relation_space", side_effect=AssertionError):
             path = Path(root) / "session_01.pth"
             path.write_bytes(b"readonly")
-            scores = r.replay_checkpoints(Path(root), cfg, source_version=11)
+            with patch.object(r, "_report_paired_curves") as report:
+                scores = r.replay_checkpoints(Path(root), cfg, source_version=source_version)
+            rows = report.call_args.args[1]
+            self.assertEqual([d["deployed"] for d in rows], [f"v{target_version}"] * 2)
+            self.assertEqual(rows[1][f"v{source_version}_acc"], a1)
+            if target_version == 13:
+                self.assertEqual(rows[0]["v12_acc"], a0)
+                self.assertIn("v12_task_acc", rows[1])
+                self.assertIn("lost_vs_v12_by_task", rows[1])
             self.assertEqual(path.read_bytes(), b"readonly")
         self.assertEqual(scores[0], a0)
         self.assertEqual(len(scores), 2)
-        self.assertNotIn("initial_centers", inc["deployment"])
+        if source_version == 11:
+            self.assertNotIn("initial_centers", inc["deployment"])
         restored = r._resume_state_dict_list[-1]
         updated = restored["deployment"]
-        self.assertTrue(torch.equal(updated["initial_centers"], inc["deployment"]["score_centers"]))
+        key = "initial_centers" if source_version == 12 else "score_centers"
+        self.assertTrue(torch.equal(updated["initial_centers"], inc["deployment"][key]))
         self.assertTrue(torch.equal(updated["final_feature_anchors"]["final_features"], batch["image"]))
         r._reading_v11 = False
         r._validate_deployment(restored, 1)
