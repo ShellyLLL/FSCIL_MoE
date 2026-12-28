@@ -144,7 +144,6 @@ def extend_cfg(cfg):
     cfg.TRAINER.BiMC.PCDMOE.SHOT_AWARE_PROTOTYPES = False
     cfg.TRAINER.BiMC.PCDMOE.BASE_DIRECTION_METRIC = False
     cfg.TRAINER.BiMC.PCDMOE.CONDITIONAL_PROTOTYPES = False
-    cfg.TRAINER.BiMC.PCDMOE.PROMPT_TANGENT = False
     cfg.TRAINER.BiMC.PCDMOE.VISUAL_READOUT = "legacy"
     cfg.TRAINER.BiMC.PCDMOE.BASE_SEMANTIC_CE_WEIGHT = 0.5
     cfg.TRAINER.BiMC.PCDMOE.RELATION_EPOCHS = 10
@@ -225,8 +224,6 @@ def main():
     parser.add_argument('--train_cfg', type=str, required=True, help="Path to the training configuration file")
     parser.add_argument('--resume', type=str, default='', help='Session checkpoint to resume from')
     replay = parser.add_mutually_exclusive_group()
-    replay.add_argument('--replay_v12', metavar='DIR',
-                        help='Compare frozen v12 with prompt calibration on the same encoders')
     replay.add_argument('--replay_v11', metavar='DIR',
                         help='Compare frozen v11 with v12 prototype calibration on the same encoders')
     replay.add_argument('--replay_v9', metavar='DIR',
@@ -245,11 +242,10 @@ def main():
         parser.error("--score_v3 requires --resume and evaluates only its saved session")
     if args.replay_v5 and (not args.resume or args.score_v3):
         parser.error("--replay_v5 requires --resume session_00.pth and excludes --score_v3")
-    replay_dir = args.replay_v7 or args.replay_v9 or args.replay_v11 or args.replay_v12
-    if replay_dir:
+    if args.replay_v7 or args.replay_v9 or args.replay_v11:
         if args.replay_v5 or args.score_v3 or args.resume:
             parser.error("Replay reads session_00.pth from DIR and excludes other resume options")
-        args.resume = str(Path(replay_dir) / "session_00.pth")
+        args.resume = str(Path(args.replay_v7 or args.replay_v9 or args.replay_v11) / "session_00.pth")
     overrides = list(args.opts)
     if args.resume:
         overrides += ['TRAINER.BiMC.CHECKPOINT.RESUME', args.resume]
@@ -259,7 +255,7 @@ def main():
         overrides += ['TRAINER.BiMC.END_SESSION', str(args.end_session)]
     cfg = setup_cfg(args.data_cfg, args.train_cfg, overrides)
     options = dict(score_v3=args.score_v3, replay_v5=args.replay_v5, replay_v7=args.replay_v7,
-                   replay_v9=args.replay_v9, replay_v11=args.replay_v11, replay_v12=args.replay_v12)
+                   replay_v9=args.replay_v9, replay_v11=args.replay_v11)
     if not cfg.TRAINER.BiMC.CHECKPOINT.ENABLE:
         run_training(cfg, **options)
         return
@@ -278,25 +274,21 @@ def main():
             raise
 
 
-def run_training(cfg, *, score_v3=False, replay_v5=None, replay_v7=None, replay_v9=None,
-                 replay_v11=None, replay_v12=None):
+def run_training(cfg, *, score_v3=False, replay_v5=None, replay_v7=None, replay_v9=None, replay_v11=None):
     set_seed(cfg.SEED)
     set_gpu(cfg.DEVICE.GPU_ID)
     
     from engine.engine import Runner
-    if replay_v7 or replay_v9 or replay_v11 or replay_v12:
-        directory = Path(replay_v7 or replay_v9 or replay_v11 or replay_v12)
-        version = 12 if replay_v12 else 11 if replay_v11 else 9 if replay_v9 else 7
+    if replay_v7 or replay_v9 or replay_v11:
+        directory = Path(replay_v7 or replay_v9 or replay_v11)
+        version = 11 if replay_v11 else 9 if replay_v9 else 7
         option = cfg.TRAINER.BiMC.PCDMOE
-        if (version == 12 and not option.PROMPT_TANGENT) or (version < 11 and option.PROMPT_TANGENT):
-            raise ValueError("Use PROMPT_TANGENT=True with v11 or v12 replay only.")
         if not (option.SEMANTIC_RELATION_TRANSFER and option.CONDITIONAL_PROTOTYPES
                 and option.VISUAL_READOUT == "multiscale"):
             raise ValueError("Replay requires the unified conditional prototype profile.")
         original = cfg.clone()
         original.defrost()
-        original.TRAINER.BiMC.PCDMOE.CONDITIONAL_PROTOTYPES = version in (9, 11, 12)
-        original.TRAINER.BiMC.PCDMOE.PROMPT_TANGENT = False
+        original.TRAINER.BiMC.PCDMOE.CONDITIONAL_PROTOTYPES = version in (9, 11)
         original.TRAINER.BiMC.CHECKPOINT.ENABLE = False
         original.DATASET.SUPPORT_MANIFEST_AUTO_SAVE = False
         original.freeze()

@@ -323,9 +323,6 @@ class Runner:
 
     def _expansion_policy(self):
         """Versioned contract for sequential adapted-stream AE-driven expansion."""
-        if _cfg_value(self._pcdmoe(), "PROMPT_TANGENT", False) and not (
-                self._uses_semantic_relation_transfer() and self._discriminative_readout()):
-            raise ValueError("Prompt calibration requires the joint conditional PC-MoE profile.")
         moe = self._visual_moe_cfg()
         inc = self.cfg.TRAINER.BiMC.INCREMENTAL
         opt = self.cfg.TRAINER.BiMC.OPTIM
@@ -430,8 +427,7 @@ class Runner:
             policy["version"] = 29
             policy["pcdmoe"] = dict(option)
             for key in ("SEMANTIC_RELATION_TRANSFER", "SHOT_AWARE_PROTOTYPES", "BASE_DIRECTION_METRIC",
-                        "VISUAL_READOUT", "CONDITIONAL_PROTOTYPES", "PROMPT_TANGENT",
-                        "BASE_SEMANTIC_CE_WEIGHT", "RELATION_EPOCHS", "RELATION_LR"):
+                        "VISUAL_READOUT", "CONDITIONAL_PROTOTYPES", "BASE_SEMANTIC_CE_WEIGHT", "RELATION_EPOCHS", "RELATION_LR"):
                 policy["pcdmoe"].pop(key, None)
             if not float(_cfg_value(option, "BASE_VISUAL_GEOMETRY_WEIGHT", 0.0)):
                 policy["pcdmoe"].pop("BASE_VISUAL_GEOMETRY_WEIGHT", None)
@@ -481,8 +477,7 @@ class Runner:
             }
             if self._readout() != "legacy":
                 version = (9 if getattr(self, "_reading_v9", False) else
-                           11 if getattr(self, "_reading_v11", False) else
-                           13 if self._prompt_tangent() else 12)
+                           11 if getattr(self, "_reading_v11", False) else 12)
                 policy["semantic_relation_transfer"].update(
                     version=version if self._conditional_nodes() else 7, readout=self._readout())
         return policy
@@ -872,11 +867,6 @@ class Runner:
         old_hidden = source_version == 7 and saved_relation.get("readout") == "hidden"
         migrate_readout = (target_version in (7, 12) and (source_version in (3, 5, 6) or old_hidden
                             or (source_version in (7, 8, 9, 10, 11) and target_version == 12)))
-        # v13 accepts only the all-Base templates and fixed metric of v11/v12.
-        if target_version == 13:
-            if source_version not in (11, 12, 13):
-                raise ValueError("v13 requires v11/v12 Session 0 or native v13 history.")
-            migrate_readout = source_version != 13
         if migrate_readout or (source_version, target_version) in ((3, 5), (3, 6), (5, 6)):
             # Only Session 0 has a complete, reproducible history in one file.
             if completed_session != 0:
@@ -918,7 +908,7 @@ class Runner:
             refit_base = checkpoint_policy == legacy
             if refit_base and self._checkpoint_enabled() and path.resolve().parent == self._checkpoint_dir().resolve():
                 raise ValueError("Set TRAINER.BiMC.CHECKPOINT.DIR to a separate directory for the refitted Base.")
-        # Legacy read-only profile compatibility.
+        # Only v11 already has the same fixed-Base templates as v12.
         replay = (not self._checkpoint_enabled() and target_version in (5, 7)
                   and not _cfg_value(self.cfg.DATASET, "SUPPORT_MANIFEST_AUTO_SAVE", True))
         if (checkpoint_policy != configured_policy and source_version in (3, 5, 6, 7, 8)
@@ -1162,7 +1152,7 @@ class Runner:
             if relation_state != self._uses_semantic_relation_transfer():
                 raise ValueError("Checkpoint prototype calibration does not match semantic relation transfer settings.")
             if relation_state:
-                if migrate_readout and source_version not in (9, 10, 11, 12):
+                if migrate_readout and source_version not in (9, 10, 11):
                     # Only Base can be rebuilt with all original training sources.
                     previous = state.pop("deployment", None)
                     if source_version in (7, 8) and saved_relation.get("readout") == "multiscale":
@@ -1173,7 +1163,7 @@ class Runner:
                             "image_proto", "base_metric", "visual_relation_weight", "final_feature_anchors")}
                         self._validate_deployment({**state, "deployment": self._base_deployment_source},
                                                   0, raw_base=True)
-                elif source_version in (7, 9, 10, 11, 12, 13):
+                elif source_version in (7, 9, 10, 11, 12):
                     if migrate_readout and source_version in (9, 10) and target_version == 12:
                         base = state["deployment"]
                         saved_stats = base["statistics"]
@@ -2928,9 +2918,6 @@ class Runner:
     def _discriminative_readout(self):
         return self._joint_readout() and not getattr(self, "_reading_v11", False)
 
-    def _prompt_tangent(self):
-        return self._discriminative_readout() and _cfg_value(self._pcdmoe(), "PROMPT_TANGENT", False)
-
     def _validate_deployment(self, state, session, *, raw_base=False):
         """Check the extra frozen statistics before allowing incremental resume."""
         bank = state.get("deployment")
@@ -3036,7 +3023,7 @@ class Runner:
         return metric, weight
 
     @torch.no_grad()
-    def _fit_deployment(self, states, *, saved=None, v12_history=None):
+    def _fit_deployment(self, states, *, saved=None):
         """Encode only this session's training sources with its frozen birth encoder."""
         session = len(states) - 1
         state = states[-1]
@@ -3099,7 +3086,7 @@ class Runner:
                         base["statistics"], base["base_metric"])
             self._freeze_scoring_rows(states, deployment, x, columns, sources, means)
             if session and self._discriminative_readout():
-                self._refine_incoming(states, deployment, x, labels, sources, v12_history=v12_history)
+                self._refine_incoming(states, deployment, x, labels, sources)
         # Statistical estimates live on CPU, while fresh prototypes may be on
         # CUDA. Validate the exact checkpoint snapshot before publishing it.
         snapshot = self._cpu_copy(deployment)
@@ -3108,7 +3095,7 @@ class Runner:
         print(f"=> [Visual-Readout][S{session}] mode={self._readout()} sources={len(x)} dim={x.size(1)}")
 
     @torch.no_grad()
-    def _refine_incoming(self, states, deployment, features, labels, sources, *, v12_history=None):
+    def _refine_incoming(self, states, deployment, features, labels, sources):
         """After all RD decisions, including all-REUSE, fit only the incoming rows."""
         state = states[-1]
         ids = torch.as_tensor(state["class_ids"], device=features.device)
@@ -3120,11 +3107,8 @@ class Runner:
             raise ValueError("Support graph does not reproduce the initial deployment rows.")
         # Preserve the exact initial rows for paired evaluation and zero-update fallback.
         bank["global_full"][-len(ids):] = initial
-        scale = float(self.cfg.TRAINER.BiMC.INCREMENTAL.LOGIT_SCALE)
-        final, diagnostics = graph.refine(bank, states[:-1], scale, prompt_tangent=self._prompt_tangent())
-        if v12_history is not None:
-            control, _ = graph.refine(bank, states[:-1], scale, reference_rows=torch.cat(v12_history))
-            v12_history.append(control.cpu())
+        final, diagnostics = graph.refine(bank, states[:-1],
+                                         float(self.cfg.TRAINER.BiMC.INCREMENTAL.LOGIT_SCALE))
         anchors = state["final_feature_anchors"]
         source_ids = anchors["source_ids"].cpu().reshape(-1)
         matches = source_ids[:, None].eq(sources.cpu().reshape(-1))
@@ -4859,9 +4843,6 @@ class Runner:
                 "class_groups": class_groups.detach().cpu(), "history": trace}
 
     def _report_performance_acceptance(self, session_id, accuracy):
-        if accuracy.get("relation_diagnostics", {}).get("deployed") == "v13":
-            # The legacy CUB target of 76.34 is superseded by report_fscil_goals.
-            return
         settings = _cfg_value(self.cfg.TRAINER.BiMC, "PERFORMANCE_ACCEPTANCE", None)
         if not bool(_cfg_value(settings, "ENABLE", False)):
             return
@@ -4943,13 +4924,9 @@ class Runner:
         return self.data_manager.num_tasks - 1 if configured_end < 0 else min(
             configured_end, self.data_manager.num_tasks - 1)
 
-    def _score_restored_session(self, frozen_v12=None):
+    def _score_restored_session(self):
         self.model.eval()
         bank = self._deployment_classifier(self._resume_state_dict_list)
-        if frozen_v12 is not None:
-            ids = torch.cat([torch.as_tensor(s["class_ids"], device=self.device)
-                             for s in self._resume_state_dict_list])
-            bank["frozen_v12"] = torch.cat(frozen_v12).to(self.device)[ids.argsort()]
         return self.inference_task_bilevel(self._resume_completed_session, bank)
 
     @staticmethod
@@ -4957,7 +4934,7 @@ class Runner:
         """Print complete diagnostics only. Never use evaluation labels to choose a readout."""
         if not diagnostics:
             return
-        for label in ("v5", "v6", "before_direction", "v7", "conditional", "v8", "v9", "v10", "v11", "v12", "v13"):
+        for label in ("v5", "v6", "before_direction", "v7", "conditional", "v8", "v9", "v10", "v11", "v12"):
             key = f"{label}_acc"
             if all(key in row for row in diagnostics):
                 curve = [row[key] for row in diagnostics]
@@ -4974,7 +4951,7 @@ class Runner:
             return
         for label, key in (("v7", "v7_task_acc"), ("v8", "v8_task_acc"),
                            ("v9", "v9_task_acc"), ("v10", "final_task_acc"), ("v11", "v11_task_acc"),
-                           ("v12", "v12_task_acc"), ("v13", "final_task_acc")):
+                           ("v12", "final_task_acc")):
             # Legacy diagnostics only stored per-task scores for the deployed rule.
             if key not in last and last.get("deployed", "v8") == label:
                 key = "final_task_acc"
@@ -4994,21 +4971,15 @@ class Runner:
         """Restore frozen encoders. Recompute the curve without updating source checkpoints."""
         if self._resume_completed_session != 0 or self._checkpoint_enabled():
             raise ValueError("Read-only replay must start from session_00.pth.")
-        if source_version not in (5, 7, 9, 11, 12):
-            raise ValueError("Replay requires v5, unified v7, v9, v11 or v12 checkpoints.")
-        if source_version == 12 and not scoring_cfg.TRAINER.BiMC.PCDMOE.PROMPT_TANGENT:
-            raise ValueError("v12 replay requires PROMPT_TANGENT=True.")
+        if source_version not in (5, 7, 9, 11):
+            raise ValueError("Replay requires v5, unified v7, v9 or v11 checkpoints.")
         sources = [directory / f"session_{i:02d}.pth" for i in range(1, self._end_task() + 1)]
         for path in sources:
             if not path.is_file():
                 raise FileNotFoundError(f"Missing v{source_version} Session checkpoint: {path}")
 
         original = self.cfg
-        self._legacy_comparison = source_version < 11
-        # For a v11 source, reconstruct the paired v12 curve on the same
-        # embeddings. A v12 source already contains its exact published rows.
-        reconstruct_v12 = source_version == 11 and scoring_cfg.TRAINER.BiMC.PCDMOE.PROMPT_TANGENT
-        frozen_v12 = [] if source_version == 12 or reconstruct_v12 else None
+        self._legacy_comparison = source_version != 11
         manifest = self._support_manifest_hash()
         saved, reference, scores, tasks = [], [], [], []
         centers, deployments, diagnostics = [], [], []
@@ -5032,37 +5003,28 @@ class Runner:
             try:
                 if self._readout() != "legacy":
                     self._validate_semantic_relation_config()
-                    for i, (history, cached) in enumerate(zip(self._resume_state_dict_list, deployments)):
-                        if source_version in (11, 12):
+                    for history, cached in zip(self._resume_state_dict_list, deployments):
+                        if source_version == 11:
                             source = history["deployment"]
                             initial = cached.get("initial_centers", cached["score_centers"])
-                            if source_version == 12 and not torch.equal(source["score_centers"], frozen_v12[i]):
-                                raise ValueError(f"v12 published rows changed at {path}.")
                             if (not torch.equal(source["image_proto"], cached["image_proto"])
-                                    or not torch.equal(source.get("initial_centers", source["score_centers"]), initial)
+                                    or not torch.equal(source["score_centers"], initial)
                                     or ("estimated_proto" in cached and not torch.equal(
                                         source["estimated_proto"], cached["estimated_proto"]))):
-                                raise ValueError(f"v{source_version} historical rows changed at {path}.")
+                                raise ValueError(f"v11 historical rows changed at {path}.")
                         if source_version in (7, 9) and any(
                                 not torch.equal(history["deployment"][key], cached[key])
                                 for key in (("image_proto", "score_centers") if source_version == 9
                                             else ("image_proto",))):
                             raise ValueError(f"Deployment history changed at {path}.")
                         history["deployment"] = cached
-                    if source_version == 12 or (reconstruct_v12 and session == 0):
-                        current = self._resume_state_dict_list[-1]["deployment"]
-                        frozen_v12.append(current["score_centers"])
-                    if source_version == 7 or (source_version in (9, 11, 12) and session > 0):
+                    if source_version == 7 or (source_version in (9, 11) and session > 0):
                         current = self._resume_state_dict_list[-1].get("deployment")
                         if current is None:
                             raise ValueError("Missing multiscale deployment in replay.")
-                        if source_version == 12:
-                            # Start from the graph. Applying a second residual to v12 would bias the pair.
-                            current = dict(current, score_centers=current["initial_centers"])
                         self.model.eval()
-                        self._fit_deployment(self._resume_state_dict_list, saved=current,
-                                             v12_history=frozen_v12 if reconstruct_v12 else None)
-                acc = self._score_restored_session(frozen_v12)
+                        self._fit_deployment(self._resume_state_dict_list, saved=current)
+                acc = self._score_restored_session()
                 if self._readout() != "legacy":
                     deployments.append(self._resume_state_dict_list[-1]["deployment"])
                 diagnostics.append(acc["relation_diagnostics"])
@@ -5076,19 +5038,13 @@ class Runner:
             self.acc_list, self.task_acc_list = scores, tasks
             self._record_accuracy(session, acc)
         if saved != reference:
-            if source_version in (11, 12):
-                raise ValueError(f"Frozen v{source_version} replay mismatch. Saved {saved}, reproduced {reference}.")
+            if source_version == 11:
+                raise ValueError(f"Frozen v11 replay mismatch. Saved {saved}, reproduced {reference}.")
             print(f"=> [Replay] Recomputed v{source_version} differs from the saved scores {saved}. "
                   "Check the input dataset, preprocessing and precision.")
         self._report_paired_curves("Replay", diagnostics)
-        if source_version in (11, 12):
-            if frozen_v12 is not None:
-                print(f"=> [Replay-v12] source={'reconstructed' if reconstruct_v12 else 'published'} "
-                      f"final_delta_pp={scores[-1] - diagnostics[-1]['v12_acc']:+.2f} "
-                      f"base_delta_pp={tasks[-1][0] - diagnostics[-1]['v12_task_acc'][0]:+.2f}")
-            report_fscil_goals(scoring_cfg.DATASET.NAME, scores, tasks[-1][0],
-                               version=13 if frozen_v12 is not None else 12,
-                               paired_base=diagnostics[-1]["v12_task_acc"][0] if frozen_v12 is not None else None)
+        if source_version == 11:
+            report_fscil_goals(scoring_cfg.DATASET.NAME, scores, tasks[-1][0], version=12)
         return scores
 
     def _refresh_base_templates(self):
@@ -5130,8 +5086,6 @@ class Runner:
             if self._conditional_nodes():
                 print(f"=> [Base-Check] saved={source_acc:.2f} rescored={acc['mean_acc']:.2f} "
                       f"delta_pp={acc['mean_acc']-source_acc:+.2f}")
-                if self._prompt_tangent() and acc["mean_acc"] != source_acc:
-                    raise ValueError("Base replay mismatch. No incremental training or checkpoint write.")
             self.acc_list, self.task_acc_list = [], []
             self._record_accuracy(0, acc)
             if self.session_diagnostics:
@@ -5346,9 +5300,8 @@ class Runner:
                        for row in self.session_diagnostics]
         if len(diagnostics) == len(self.acc_list):
             self._report_paired_curves("Paired", diagnostics)
-        if diagnostics and diagnostics[-1].get("deployed") in ("v12", "v13"):
-            report_fscil_goals(self.cfg.DATASET.NAME, self.acc_list, self.task_acc_list[-1][0],
-                               version=int(diagnostics[-1]["deployed"][1:]))
+        if diagnostics and diagnostics[-1].get("deployed") == "v12":
+            report_fscil_goals(self.cfg.DATASET.NAME, self.acc_list, self.task_acc_list[-1][0], version=12)
         print(f"\nFinal session accuracy: {self.acc_list}")
         print("Session-wise class accuracy:")
         for index, values in enumerate(self.task_acc_list):
@@ -5372,7 +5325,7 @@ class Runner:
             axis = math.sqrt(state_dict["axis_strength"]) * readout_direction.to(prototypes)
             final_bank = deployment_unit(conditional, axis)
             prototypes = metric_unit(v7_centers.to(self.device), metric)
-        readout_scores, initial_scores, frozen_scores = [], [], []
+        readout_scores, initial_scores = [], []
         if readout_direction is not None:
             readout_direction = readout_direction.to(prototypes)
             readout_bank = deployment_unit(prototypes, readout_direction)
@@ -5424,8 +5377,6 @@ class Runner:
                     anchored_scores.append(100.0 * shared_features @ score_centers.T)
                     if "initial_centers" in state_dict:
                         initial_scores.append(100.0 * shared_features @ state_dict["initial_centers"].T)
-                    if "frozen_v12" in state_dict:
-                        frozen_scores.append(100.0 * shared_features @ state_dict["frozen_v12"].T)
                     if competition is not None:
                         query = competition_unit(shared_features, *competition)
                         metric_scores_v10.append(100.0 * query @ state_dict["competition_centers"].T)
@@ -5543,24 +5494,16 @@ class Runner:
                     comparison["v11_acc"] = float(result["mean_acc"])
                     comparison["v11_task_acc"] = comparison["final_task_acc"]
                     if initial_scores:
-                        readout_label = "v13" if self._prompt_tangent() else "v12"
+                        readout_label = "v12"
                         original = torch.cat(initial_scores)
                         initial = self.evaluator.calc_accuracy(original, targets, task_id, class_ids=class_ids)
                         was_correct = class_ids[original.argmax(1)].eq(targets)
-                        comparison[f"{readout_label}_acc"] = float(result["mean_acc"])
-                        comparison[f"{readout_label}_task_acc"] = comparison["final_task_acc"]
                         comparison.update(v11_acc=float(initial["mean_acc"]),
                                           v11_task_acc=[float(v) for v in initial["task_acc"]],
+                                          v12_acc=float(result["mean_acc"]),
+                                          v12_task_acc=comparison["final_task_acc"],
                                           gained_vs_v11_by_task=(masks & correct & ~was_correct).sum(1).tolist(),
                                           lost_vs_v11_by_task=(masks & ~correct & was_correct).sum(1).tolist())
-                        if frozen_scores:
-                            frozen = torch.cat(frozen_scores)
-                            previous = self.evaluator.calc_accuracy(frozen, targets, task_id, class_ids=class_ids)
-                            was = class_ids[frozen.argmax(1)].eq(targets)
-                            comparison.update(v12_acc=float(previous["mean_acc"]),
-                                              v12_task_acc=[float(v) for v in previous["task_acc"]],
-                                              gained_vs_v12_by_task=(masks & correct & ~was).sum(1).tolist(),
-                                              lost_vs_v12_by_task=(masks & ~correct & was).sum(1).tolist())
                 comparison.update(
                     v5_acc=float(v5["mean_acc"]), v5_task_acc=[float(v) for v in v5["task_acc"]],
                     v6_acc=float(v6["mean_acc"]), v6_task_acc=[float(v) for v in v6["task_acc"]],
