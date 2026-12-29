@@ -624,6 +624,16 @@ class BiMC(nn.Module):
         return pool_source_views(torch.stack(vectors, dim=1))
 
     @torch.no_grad()
+    def paired_visual_readout(self, images):
+        """Run each frozen prefix once. Pool both visual tails by source."""
+        pairs = [self.clip_model.encode_image(v, return_reference=True)
+                 for v in self.multiscale_views(images.to(self.device))]
+        adapted, frozen = zip(*pairs)
+        a, b, c, d = [F.normalize(v.float(), dim=-1) for v in adapted]
+        return (F.normalize(a + b + c + d, dim=-1), a + b,
+                pool_source_views(torch.stack(frozen, dim=1)))
+
+    @torch.no_grad()
     def visual_readout(self, images):
         """One four-view projected embedding per source, plus the global pair for diagnostics."""
         views = BiMC.multiscale_views(images.to(self.device))

@@ -870,7 +870,7 @@ class UnifiedDynamicMoETests(unittest.TestCase):
             if use_relation:
                 # A serialized multiscale Base keeps the original deployment
                 # directions and graph. Incremental checkpoints cannot migrate.
-                for version in (7, 8, 9, 10, 11):
+                for version in (7, 8, 9, 10, 11, 12):
                     target = cfg.clone()
                     target.defrost()
                     option = target.TRAINER.BiMC.PCDMOE
@@ -879,7 +879,7 @@ class UnifiedDynamicMoETests(unittest.TestCase):
                     option.VISUAL_READOUT = "multiscale"
                     option.CONDITIONAL_PROTOTYPES = True
                     target.TRAINER.BiMC.CHECKPOINT.RESUME = directory + f"/v{version}.pth"
-                    target.TRAINER.BiMC.CHECKPOINT.DIR = directory + "/v12"
+                    target.TRAINER.BiMC.CHECKPOINT.DIR = directory + "/v13"
                     target.freeze()
                     restored = Runner.__new__(Runner)
                     restored.cfg, restored.device = target, torch.device("cpu")
@@ -891,18 +891,18 @@ class UnifiedDynamicMoETests(unittest.TestCase):
                     state = payload["task_states"][0]
                     bank = state["deployment"] = {k: state[k] for k in (
                         "image_proto", "base_metric", "visual_relation_weight", "final_feature_anchors")}
-                    if version in (9, 10, 11):
+                    if version in (9, 10, 11, 12):
                         dim = bank["image_proto"].shape[1]
                         bank.update(score_centers=bank["image_proto"].clone(), axis_strength=0.,
                                     statistics=dict(means=bank["image_proto"].clone(),
                                                     within=torch.eye(dim), between=torch.eye(dim)))
-                    if version == 11:
+                    if version in (11, 12):
                         bank["statistics"]["semantic_mix"] = .3
                     torch.save(payload, target.TRAINER.BiMC.CHECKPOINT.RESUME)
                     restored._load_resume_checkpoint_if_requested()
                     self.assertTrue(restored._rescore_base)
-                    self.assertEqual(restored._refresh_templates, version != 11)
-                    if version in (9, 10, 11):
+                    self.assertEqual(restored._refresh_templates, version not in (11, 12))
+                    if version in (9, 10, 11, 12):
                         self.assertTrue(torch.equal(restored._resume_state_dict_list[0]["deployment"]["score_centers"],
                                                     bank["score_centers"]))
                     else:

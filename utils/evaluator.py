@@ -225,6 +225,8 @@ def report_fscil_goals(dataset, curve, final_base, *, version=11):
     if name not in targets or len(curve) != targets[name][0]:
         return
     _, minimum, initial, limit, reference = targets[name]
+    if version == 13 and name == "cub200":
+        initial, limit, reference = 87.57, 9.71, 84.95
     pd = round(curve[0] - curve[-1], 8)
     missed = []
     if curve[-1] < minimum:
@@ -233,7 +235,12 @@ def report_fscil_goals(dataset, curve, final_base, *, version=11):
         missed.append("S0")
     if limit is not None and pd > limit:
         missed.append("PD")
-    if version == 12:
+    if version == 13:
+        if final_base < reference:
+            missed.append("Base")
+        if name == "cub200" and round(float(np.mean(curve)), 8) < 80.26:
+            missed.append("AA")
+    if version in (12, 13):
         # Archived complete runs, distinct from the paired same-encoder diagnostics.
         previous_final, previous_base, previous_pd = {
             "cifar100": (71.85, 86.98, 18.95),

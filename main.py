@@ -225,7 +225,7 @@ def main():
     parser.add_argument('--resume', type=str, default='', help='Session checkpoint to resume from')
     replay = parser.add_mutually_exclusive_group()
     replay.add_argument('--replay_v11', metavar='DIR',
-                        help='Compare frozen v11 with v12 prototype calibration on the same encoders')
+                        help='Compare v11, v12 and joint visual calibration on frozen v11 encoders')
     replay.add_argument('--replay_v9', metavar='DIR',
                         help='Fit the shared visual metric and compare with frozen v9, without retraining')
     replay.add_argument('--replay_v7', metavar='DIR',

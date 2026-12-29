@@ -13,7 +13,7 @@ case "${4:-all}" in
 esac
 for dataset in "${datasets[@]}"; do
     input="checkpoints/pcmoe_${dataset}_relation_v11"
-    output="checkpoints/pcmoe_${dataset}_relation_v12"
+    output="checkpoints/pcmoe_${dataset}_relation_v13"
     if [[ $mode != scratch ]]; then
         last=0
         if [[ $mode == replay ]]; then

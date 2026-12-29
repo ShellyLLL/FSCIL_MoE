@@ -138,6 +138,68 @@ def competition_unit(rows, basis, scale):
     return F.normalize(parallel + scale * (rows - parallel), dim=1)
 
 
+def _base_energy(adapted, basis):
+    return (adapted @ basis).square().sum(-1, keepdim=True).clamp(0, 1)
+
+
+def _joint_unit(adapted, reference, energy):
+    # Both blocks have unit norm. Retain the fraction of adapted energy
+    # explained by Base and use the remaining energy for the frozen view.
+    return F.normalize(torch.cat((energy.sqrt() * adapted,
+                                  (1 - energy).sqrt() * reference), dim=-1), dim=-1)
+
+
+def joint_visual_features(adapted, reference, metric):
+    """One class-independent embedding. No text, labels or batch statistics."""
+    energy = _base_energy(adapted, metric["basis"])
+    frozen = F.normalize((reference.float() - metric["center"]) @ metric["matrix"], dim=1)
+    return _joint_unit(adapted, frozen, energy)
+
+
+@torch.no_grad()
+def fit_joint_visual_rows(adapted, reference, columns, centers, text, *, metric=None):
+    """Use all Base classes once, then estimate each new row on its real support.
+
+    On Base, adapted contains the existing class-balanced training anchors.
+    Thereafter adapted and reference are the pooled views of the same sources.
+    """
+    from models.pcdmoe import shared_visual_metric
+
+    columns = columns.long()
+    k = len(centers)
+    counts = columns.bincount(minlength=k)
+    if len(columns) != len(reference) or len(counts) != k or (counts == 0).any() or len(text) != k:
+        raise ValueError("Joint visual calibration requires aligned, populated class rows.")
+    means = torch.stack([reference[columns == i].mean(0) for i in range(k)])
+    visual = F.normalize(means, dim=1)
+    if metric is None:
+        matrix = shared_visual_metric(reference, columns, power=.5, ridge=1., centering=0.)["matrix"]
+        within = ((reference - means[columns]) @ matrix).square().sum(1).mean()
+        between = ((means - means.mean(0)) @ matrix).square().sum(1).mean()
+        metric = dict(matrix=matrix, center=visual.mean(0), text_center=text.mean(0),
+                      basis=base_span(centers).to(centers),
+                      dispersion=(within / between.clamp_min(1e-12)).sqrt())
+        energy = _base_energy(adapted, metric["basis"]).mean()
+    else:
+        if len(adapted) != len(columns):
+            raise ValueError("Adapted and reference sources disagree.")
+        energies = _base_energy(adapted, metric["basis"])
+        energy = torch.stack([energies[columns == i].mean(0) for i in range(k)])
+    # Transport prompt contrasts through the dual of the whitening map.
+    # Uncertainty of each sample mean decreases with independent source count.
+    contrast = text - metric["text_center"]
+    direction = torch.linalg.solve(metric["matrix"].double(), contrast.T.double()).T.float()
+    # Match the query geometry before averaging. Each original has unit weight.
+    samples = F.normalize((reference - metric["center"]) @ metric["matrix"], dim=1)
+    observed = F.normalize(torch.stack([samples[columns == i].mean(0) for i in range(k)]), dim=1)
+    uncertainty = metric["dispersion"] / counts.float().sqrt()[:, None]
+    estimate = F.normalize(observed + uncertainty * F.normalize(direction, dim=1), dim=1)
+    rows = _joint_unit(centers, estimate, energy)
+    if not torch.isfinite(rows).all() or (rows.norm(dim=1) < .9999).any():
+        raise FloatingPointError("Invalid joint visual centers.")
+    return rows, metric
+
+
 @torch.enable_grad()
 def fit_competition_scale(centers, n_base, features, labels, positives, max_temperature):
     """Fit the complement scale on training images only. Labels are birth-order columns.

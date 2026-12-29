@@ -45,4 +45,4 @@ TRAINER:
       LAYER_FEATURE_PRESERVATION_WEIGHT: 8.0
       HISTORICAL_CE_WEIGHT: 1.0
     CHECKPOINT:
-      DIR: checkpoints/pcmoe_relation_v12
+      DIR: checkpoints/pcmoe_relation_v13

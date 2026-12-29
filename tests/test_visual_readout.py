@@ -90,6 +90,7 @@ class ReadoutTests(TestCase):
         runner.device = "cpu"
         runner.model = Mock()
         runner.model_without_dp = SimpleNamespace(visual_readout=lambda x, *_: (F.normalize(x), x))
+        runner.model_without_dp.paired_visual_readout = lambda x: (F.normalize(x), x, F.normalize(x))
         runner.parse_batch = lambda batch: (batch["image"], batch["label"])
         self.data = dict(image=torch.rand(6, 4), label=torch.tensor([2, 9, 2, 9, 2, 9]), source_id=torch.arange(6))
         runner.data_manager = SimpleNamespace(
@@ -286,10 +287,13 @@ class ReadoutTests(TestCase):
                                image_proto=z[:1], support_count=torch.tensor([5]),
                                final_feature_anchors=dict(labels=labels[:2], source_ids=sources[:2])))
             previous_rows = restored["score_centers"].clone()
+            previous_joint = restored["joint_centers"].clone()
             previous_ids = restored["class_ids"]
             restored = r._deployment_classifier(states)
             rows = r._targets_to_columns(previous_ids, restored)
             self.assertTrue(torch.equal(previous_rows, restored["score_centers"][rows]))
+            self.assertTrue(torch.equal(previous_joint, restored["joint_centers"][rows]))
+            torch.testing.assert_close(restored["joint_centers"].norm(dim=1), torch.ones(len(rows) + 1))
             r._validate_deployment(states[-1], t)
             self.assertTrue(torch.equal(r._deployment_classifier(states)["score_centers"],
                                         restored["score_centers"]))
@@ -359,7 +363,7 @@ class ReadoutTests(TestCase):
                    final_feature_anchors=dict(labels=batch["label"], source_ids=batch["source_id"]))
         test = {key: torch.cat((self.data[key], batch[key])) for key in ("image", "label")}
         r.data_manager.get_dataloader.side_effect = lambda i, source, **kw: [
-            batch if source == "train" else (test if i else self.data)]
+            (batch if source == "train" else test) if i else self.data]
         bank = r._deployment_classifier([self.base, inc])
         a1 = r.inference_task_bilevel(1, bank)["mean_acc"]
         cfg = r.cfg.clone()
@@ -381,9 +385,12 @@ class ReadoutTests(TestCase):
         with TemporaryDirectory() as root, patch.object(r, "_fit_relation_space", side_effect=AssertionError):
             path = Path(root) / "session_01.pth"
             path.write_bytes(b"readonly")
-            scores = r.replay_checkpoints(Path(root), cfg, source_version=11)
+            with patch.object(r, "_report_paired_curves") as curves:
+                scores = r.replay_checkpoints(Path(root), cfg, source_version=11)
+            records = curves.call_args.args[1]
+            self.assertEqual([row["v11_acc"] for row in records], [a0, a1])
+            self.assertEqual([row["v13_acc"] for row in records], scores)
             self.assertEqual(path.read_bytes(), b"readonly")
-        self.assertEqual(scores[0], a0)
         self.assertEqual(len(scores), 2)
         self.assertNotIn("initial_centers", inc["deployment"])
         restored = r._resume_state_dict_list[-1]
