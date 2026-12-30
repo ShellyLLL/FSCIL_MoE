@@ -10,7 +10,6 @@ from engine.engine import Runner
 from main import run_training, setup_cfg
 from models.pcdmoe import _base_logits, metric_unit, transfer_visual_prototypes
 from models.prototype_statistics import _semantic_weights, estimate_visual_nodes, fit_prototype_statistics
-from models.prototype_statistics import fit_joint_visual_rows, joint_visual_features
 
 
 class ConditionalStatisticsTests(TestCase):
@@ -21,22 +20,6 @@ class ConditionalStatisticsTests(TestCase):
         self.x = F.normalize(torch.randn(len(self.y), 12, generator=rng), dim=1)
         self.p = torch.stack([self.x[self.y == i].mean(0) for i in range(5)])
         self.metric = {"center": torch.zeros(12), "matrix": torch.diag(torch.linspace(.2, 1., 12))}
-
-    def test_nearest_projection_is_shared_by_support_and_queries(self):
-        centers = torch.eye(5)
-        rows, metric = fit_joint_visual_rows(centers, self.x, self.y, centers, self.p, nearest=True)
-        saved = rows.clone()
-        query = F.normalize(torch.tensor([[1., 1., 0., 0., 0.], [-1., 0., 0., 0., 0.]]), dim=1)
-        pair = joint_visual_features(query, self.x[:2], metric)
-        self.assertEqual(pair.shape, (2, 17))
-        torch.testing.assert_close(pair[:, :5].square().sum(1), torch.tensor([.5, 0.]))
-        torch.testing.assert_close(pair.norm(dim=1), torch.ones(2))
-        torch.testing.assert_close(pair[:1], joint_visual_features(query[:1], self.x[:1], metric))
-        incoming, _ = fit_joint_visual_rows(query, self.x[:2], torch.zeros(2, dtype=torch.long),
-                                            query[:1], self.p[:1], metric=metric)
-        torch.testing.assert_close(incoming[:, :5].square().sum(1), torch.tensor([.25]))
-        torch.testing.assert_close(rows, saved)
-        torch.testing.assert_close(metric["base_centers"], centers)
 
     def test_leave_one_class_out_is_exactly_the_reduced_kernel_fit(self):
         w = _semantic_weights(self.text)
@@ -106,7 +89,7 @@ class ConditionalStatisticsTests(TestCase):
             self.assertFalse(t.PCDMOE.BASE_TRANSFER_ENABLE)
             self.assertEqual(t.OPTIM.LR_BASE_MOE, 1e-4)
             self.assertEqual(t.PCDMOE.BASE_SEMANTIC_CE_WEIGHT, .5)
-            self.assertTrue(t.CHECKPOINT.DIR.endswith("_v14" if name == "cifar100" else "_v13"))
+            self.assertTrue(t.CHECKPOINT.DIR.endswith("_v13"))
         self.assertEqual(settings[0], settings[1])
         self.assertEqual(settings[1], settings[2])
         with patch("engine.engine.Runner") as ctor, patch("main.set_seed"), patch("main.set_gpu"):

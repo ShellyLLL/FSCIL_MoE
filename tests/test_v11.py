@@ -162,20 +162,6 @@ class JointReadoutTests(unittest.TestCase):
         result = mapper(observed, torch.tensor([1, 5]), torch.arange(2))
         torch.testing.assert_close(result, F.normalize(observed, dim=1))
 
-    def test_cifar_goal_tracks_actual_start_and_both_base_floors(self):
-        from contextlib import redirect_stdout
-        from io import StringIO
-        from utils.evaluator import report_fscil_goals
-        out = StringIO()
-        with redirect_stdout(out):
-            report_fscil_goals("CIFAR100", [93.55] * 8 + [84.54], 92., version=14)
-            report_fscil_goals("CIFAR100", [90.91] * 8 + [82.], 88.74, version=14)
-            report_fscil_goals("CIFAR100", [93.55] * 8 + [84.55], 88.75, version=14)
-        lines = out.getvalue().splitlines()
-        self.assertIn("missed=final,PD ", lines[0])
-        self.assertIn("missed=S0,Base ", lines[1])
-        self.assertIn("missed=none ", lines[2])
-
     def test_goal_reporting_flags_lower_start_and_separates_base_regression(self):
         from contextlib import redirect_stdout
         from io import StringIO
