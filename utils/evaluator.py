@@ -227,6 +227,9 @@ def report_fscil_goals(dataset, curve, final_base, *, version=11):
     _, minimum, initial, limit, reference = targets[name]
     if version == 13 and name == "cub200":
         initial, limit, reference = 87.57, 9.71, 84.95
+    if version == 14 and name == "cifar100":
+        initial, reference = 90.92, 88.75
+        minimum = max(81.92, round(curve[0] - limit, 8))
     pd = round(curve[0] - curve[-1], 8)
     missed = []
     if curve[-1] < minimum:
@@ -235,7 +238,7 @@ def report_fscil_goals(dataset, curve, final_base, *, version=11):
         missed.append("S0")
     if limit is not None and pd > limit:
         missed.append("PD")
-    if version == 13:
+    if version in (13, 14):
         if final_base < reference:
             missed.append("Base")
         if name == "cub200" and round(float(np.mean(curve)), 8) < 80.26:

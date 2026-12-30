@@ -14,6 +14,7 @@ esac
 for dataset in "${datasets[@]}"; do
     input="checkpoints/pcmoe_${dataset}_relation_v11"
     output="checkpoints/pcmoe_${dataset}_relation_v13"
+    if [[ $dataset == cifar100 ]]; then output="checkpoints/pcmoe_cifar100_relation_v14"; fi
     if [[ $mode != scratch ]]; then
         last=0
         if [[ $mode == replay ]]; then

@@ -13,12 +13,17 @@ PC-MoE 在冻结的 CLIP ViT-B/16 上学习残差专家。每轮先按层检测�
 
 ## 统一读出
 
-当前默认使用 v13。四个视图共用冻结的视觉前缀，同时得到 MoE 特征和原始 CLIP 视觉特征。用 MoE 特征在 Base 评分中心张成空间内的投影能量分配两个视觉分量的长度。原始 CLIP 分量使用全 Base 训练图像估计的白化矩阵。逐图归一化后求类均值，按原图数量、类内散度和类间散度引入文本先验。每轮只写入新类的联合原型。推理对所有已见类计算同一个联合视觉余弦分数。文本只在构建原型时使用。
+三个数据集保留同一套 CLIP ViT-B/16 残差 MoE、训练目标、RD 扩展和全局视觉余弦分类。部署将四视图 MoE 表征与冻结参考表征拼接。参考分量通过全 Base 训练图像白化，按原图数量、类内和类间散度引入同一参考编码器的文本先验。每轮只写入新类的联合原型，测试不计算文本分数。
 
-已有 v12 权重可直接使用下面的命令。将数据集名和路径改为相应配置即可。迁移从 S0 开始，保留原编码器、专家、RD 和全 Base 模板，重新计算 S0 和所有增量轮。旧目录保持不变。
+- CUB200 和 MiniImageNet 固定使用 v13。参考分量来自共享视觉前缀的原始 CLIP 四视图，MoE 分量的能量取其在 Base 中心张成空间内的投影能量。
+- CIFAR100 使用 v14。参考分量来自冻结的 [SigLIP2 So400m/14](https://huggingface.co/google/siglip2-so400m-patch14-224/tree/78e403963a4f6a3640d07803284752326fdf4edf)，使用原方向和水平翻转。MoE 分量的能量取其在最近 Base 中心正射线上的投影能量。额外编码器改变了预训练资源和推理成本。
+
+仅 CIFAR100 需要额外安装 `python -m pip install transformers==4.51.3 sentencepiece==0.2.0`。首次运行自动下载固定版本（权重约 4.54 GB），离线时将该版本的配置、分词器和 model.safetensors 放在 `checkpoints/siglip2-so400m-patch14-224/`。参考模型不随训练检查点保存，恢复时需保留同一版本。
+
+已有 v12 或 v13 的 CIFAR100 权重可从 S0 迁移。保留原编码器、专家、RD 和全 Base 模板，重新计算 S0 并训练所有增量轮。旧目录保持不变。
 
 ~~~sh
-python main.py --data_cfg configs/datasets/cifar100.yaml --train_cfg configs/trainers/pcdmoe_cifar100.yaml --resume checkpoints/pcmoe_cifar100_relation_v12/session_00.pth
+python main.py --data_cfg configs/datasets/cifar100.yaml --train_cfg configs/trainers/pcdmoe_cifar100.yaml --resume checkpoints/pcmoe_cifar100_relation_v13/session_00.pth
 ~~~
 
 v12 让三个数据集共享训练目标与推理公式。FOMAML 只在固定的全 Base 分类器上使用两批原图互斥的训练样本。类别集合固定，内外循环都不替换任何原型。RD 按层检测，训练时只更新被触发的新增专家与对应路由列，保留历史准入检查。
@@ -38,7 +43,7 @@ v12 在专家创建前记录训练集上的全局分类结果。候选专家通�
 | 数据集 | Base 类别 | 增量协议 | DATASET.ROOT 下的路径 | 检查点目录（在 checkpoints 下） |
 |---|---:|---|---|---|
 | CUB200 | 100 | 10 轮 × 10 类 × 5 张 | CUB_200_2011/images.txt | pcmoe_cub200_relation_v13 |
-| CIFAR100 | 60 | 8 轮 × 5 类 × 5 张 | cifar-100-python/train | pcmoe_cifar100_relation_v13 |
+| CIFAR100 | 60 | 8 轮 × 5 类 × 5 张 | cifar-100-python/train | pcmoe_cifar100_relation_v14 |
 | MiniImageNet | 60 | 8 轮 × 5 类 × 5 张 | miniimagenet/images 和 miniimagenet/split 下的 train.csv、test.csv | pcmoe_miniimagenet_relation_v13 |
 
 ~~~sh
@@ -64,31 +69,45 @@ bash scripts/train_v12.sh /data/lx/fscil/data 0
 
 - `replay` 逐轮加载 `checkpoints/pcmoe_DATASET_relation_v11/session_XX.pth`，要求所有轮次齐全。冻结每轮原编码器，使用训练图像构建新中心，同次评估复算原分数。保存曲线与复算曲线不一致时会报错。仅写 v12 日志，无法验证新的专家准入。
 - 默认模式 `v11` 只需各数据集的 `session_00.pth`。保留 Base 编码器、RD、评分中心、统计量和 FOMAML 模板。查看 [Base-Check]，然后从第一轮重训全部增量。v11 增量文件只支持回放。
-- 无旧检查点时可选 `scratch` 重训 Base。脚本拒绝覆盖已有 v13 检查点。续跑使用上方单项命令，添加 `--resume` 和最后完成的 v13 文件，再追加路径与设备覆盖。
+- 无旧检查点时可选 `scratch` 重训 Base。脚本拒绝覆盖目标目录的已有检查点。续跑使用上方单项命令，添加 `--resume` 和当前版本最后完成的检查点。
 
 ### 结果判读
 
-本机 seed 1 实测，从三套本地 v12 的 Session 0 检查点恢复，重新计算初始读出并训练所有真实增量轮。表中 Novel 按全部增量测试图像加权。CIFAR100 还需要在保持 S0 的前提下净增 443 张正确预测。
+本机 seed 1 实测。v13 由原 v12 的 Session 0 恢复。CIFAR100 v14 从 v13 的 Session 0 恢复，重新计算 S0 并按原清单依次训练 8 轮真实增量。其余两套数据集保留 v13 实测结果。表中 Novel 按全部增量测试图像加权。
 
 | 数据集 | S0 | Final | AA | PD | 末轮 Base | 末轮 Novel |
 |---|---:|---:|---:|---:|---:|---:|
-| CIFAR100 | 90.92 | 77.49 | 83.277 | 13.43 | 88.75 | 60.60 |
+| CIFAR100 v14 | 93.55 | 86.54 | 89.471 | 7.01 | 92.02 | 78.33 |
+| CIFAR100 v13 | 90.92 | 77.49 | 83.277 | 13.43 | 88.75 | 60.60 |
 | MiniImageNet | 97.38 | 92.52 | 94.334 | 4.86 | 96.28 | 86.88 |
 | CUB200 | 88.16 | 79.82 | 81.980 | 8.34 | 86.87 | 72.93 |
+
+CIFAR100 v14 实测 S0–S8 为 `93.55, 91.85, 90.79, 89.17, 89.00, 88.20, 88.16, 87.98, 86.54`。末轮共答对 8654/10000，较 v13 增加 905 张，其中基类增加 196 张，增量类增加 709 张。RD 在 S1 为 B11 增加一个专家，在 S2 为 B8–B11 各增加一个，末轮专家数为 5、5、5、6。
+
+**CIFAR100 冻结检查点诊断**。下表固定同一套已保存的逐轮 MoE 特征及真实训练图像，比较参考编码器与投影方式。CLIP 参考使用四视图，SigLIP2 参考使用双视图。换用更强的预训练参考贡献了主要增益。在相同 SigLIP2 参考下，最近基类投影再提升 1.65 个百分点。缓存诊断与完整重跑末轮相差 1 张，正式结果以上表为准。
+
+| 参考特征 | 投影 | S0 | Final | 末轮 Base | 末轮 Novel |
+|---|---|---:|---:|---:|---:|
+| CLIP | 基类子空间 | 90.92 | 77.50 | 88.77 | 60.60 |
+| CLIP | 最近基类 | 90.52 | 78.03 | 88.28 | 62.65 |
+| SigLIP2 | 基类子空间 | 93.08 | 84.88 | 91.57 | 74.85 |
+| SigLIP2 | 最近基类 | 93.55 | 86.53 | 92.02 | 78.30 |
+
+在同一缓存上只保留 SigLIP2 参考原型时，末轮为 86.14%（Base 90.20%，Novel 80.05%）。联合 MoE 后基类多答对 109 张，增量类少答对 70 张，净增 39 张。
 
 | 日志字段 | 含义 |
 |---|---|
 | [FOMAML] | fixed_base_classes 为全体 Base 类数，query_acc 为外层训练批次精度 |
 | [Global-Training] | 当前训练的类别数、视图数和原图排除策略，仅在触发训练时出现 |
 | [Prototype-Competition] | base_only_acc 为基类内部精度，base_to_incremental、new_to_base、new_to_prior_incremental 为相应的误分数 |
-| [Paired][v13]、[Paired-PD][v13] | 实测曲线、AA、PD、最终基类和按图像加权的增量类准确率 |
+| [Paired]、[Paired-PD] | 实测曲线、AA、PD、最终基类和按图像加权的增量类准确率，按部署版本区分 |
 | [Admission-Competition] | 每个候选通过特征检查后，比较加入前后的新类交叉熵、新类正确数、历史锚点正确数 |
 | [Visual-Calibration] | 校准前后训练交叉熵、正确数、受保护锚点数、是否实际写入新方向 |
-| [Replay][v11]、[Replay][v12]、[Replay][v13] | 同一套 v11 编码器上复现旧曲线并对比原型校准收益 |
+| [Replay] | 同一套 v11 编码器上复现旧曲线并对比读出差异 |
 | [Paired][v11] | 完整训练中，用当前编码器和未校准的评分行得到的对照，不能当成历史 v11 实验 |
 | [Archived-v11] | 与历史三份完整 v11 日志相比，末轮总精度、基类精度和 PD 的变化，PD 差值为负表示下降 |
-| [V13-Goals] | 只在完整训练结束后报告目标差距和基类退化，独立于 CUB 的旧基线对照 |
+| [V13-Goals]、[V14-Goals] | 只在完整训练结束后报告目标差距和基类退化 |
 
-CIFAR100 要求初始精度至少 90.80、最终至少 81.80、PD 至多 9。MiniImageNet 对应 97.37、92.37、5。CUB200 保持近期 S0 至少 87.57，同时要求 v8 的 Final 至少 77.65、AA 至少 80.26、PD 至多 9.71。末轮 Base 另按 88.45、95.67、84.95 检查。即便 PD 达标也要检查基类退化。上述比较都不参与训练、分类或选模。
+CIFAR100 v14 要求 S0 至少 90.92、Final 至少为实际 S0 减 9、末轮 Base 至少 88.75。MiniImageNet 要求 S0 至少 97.37、Final 至少 92.37、PD 至多 5、末轮 Base 至少 95.67。CUB200 保持 S0 至少 87.57，同时要求 v8 的 Final 至少 77.65、AA 至少 80.26、PD 至多 9.71，末轮 Base 至少 84.95。上述比较仅用于验收。
 
 同编码器对照只用于诊断，分数不融合，评估标签不参与训练、原型选择或扩展。常规 Novel 指标对各增量任务等权平均，AA 为各轮准确率的算术平均。设初始准确率为 A0、最终基类准确率为 B、全部增量类按图像加权的准确率为 N，最终增量图像占比为 w，则 PD = (A0 − B) + w(B − N)。先核对初始准确率，再比较各轮的新类、历史类和总准确率。运行 python -m unittest discover -s tests 检查配置、生命周期和评分。

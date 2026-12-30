@@ -138,8 +138,13 @@ def competition_unit(rows, basis, scale):
     return F.normalize(parallel + scale * (rows - parallel), dim=1)
 
 
-def _base_energy(adapted, basis):
-    return (adapted @ basis).square().sum(-1, keepdim=True).clamp(0, 1)
+def _base_energy(adapted, metric):
+    if "base_centers" in metric:
+        # Projection onto the nearest positive class ray. A mixture of
+        # weak matches to many Base classes need not be a good match.
+        cosine = adapted @ metric["base_centers"].T
+        return cosine.amax(-1, keepdim=True).clamp(0, 1).square()
+    return (adapted @ metric["basis"]).square().sum(-1, keepdim=True).clamp(0, 1)
 
 
 def _joint_unit(adapted, reference, energy):
@@ -151,13 +156,13 @@ def _joint_unit(adapted, reference, energy):
 
 def joint_visual_features(adapted, reference, metric):
     """One class-independent embedding. No text, labels or batch statistics."""
-    energy = _base_energy(adapted, metric["basis"])
+    energy = _base_energy(adapted, metric)
     frozen = F.normalize((reference.float() - metric["center"]) @ metric["matrix"], dim=1)
     return _joint_unit(adapted, frozen, energy)
 
 
 @torch.no_grad()
-def fit_joint_visual_rows(adapted, reference, columns, centers, text, *, metric=None):
+def fit_joint_visual_rows(adapted, reference, columns, centers, text, *, metric=None, nearest=False):
     """Use all Base classes once, then estimate each new row on its real support.
 
     On Base, adapted contains the existing class-balanced training anchors.
@@ -177,13 +182,16 @@ def fit_joint_visual_rows(adapted, reference, columns, centers, text, *, metric=
         within = ((reference - means[columns]) @ matrix).square().sum(1).mean()
         between = ((means - means.mean(0)) @ matrix).square().sum(1).mean()
         metric = dict(matrix=matrix, center=visual.mean(0), text_center=text.mean(0),
-                      basis=base_span(centers).to(centers),
                       dispersion=(within / between.clamp_min(1e-12)).sqrt())
-        energy = _base_energy(adapted, metric["basis"]).mean()
+        if nearest:
+            metric["base_centers"] = centers
+        else:
+            metric["basis"] = base_span(centers).to(centers)
+        energy = _base_energy(adapted, metric).mean()
     else:
         if len(adapted) != len(columns):
             raise ValueError("Adapted and reference sources disagree.")
-        energies = _base_energy(adapted, metric["basis"])
+        energies = _base_energy(adapted, metric)
         energy = torch.stack([energies[columns == i].mean(0) for i in range(k)])
     # Transport prompt contrasts through the dual of the whitening map.
     # Uncertainty of each sample mean decreases with independent source count.
