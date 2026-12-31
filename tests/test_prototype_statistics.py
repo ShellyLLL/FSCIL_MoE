@@ -89,7 +89,7 @@ class ConditionalStatisticsTests(TestCase):
             self.assertFalse(t.PCDMOE.BASE_TRANSFER_ENABLE)
             self.assertEqual(t.OPTIM.LR_BASE_MOE, 1e-4)
             self.assertEqual(t.PCDMOE.BASE_SEMANTIC_CE_WEIGHT, .5)
-            self.assertTrue(t.CHECKPOINT.DIR.endswith("_v13"))
+            self.assertTrue(t.CHECKPOINT.DIR.endswith("_v15" if name == "cifar100" else "_v13"))
         self.assertEqual(settings[0], settings[1])
         self.assertEqual(settings[1], settings[2])
         with patch("engine.engine.Runner") as ctor, patch("main.set_seed"), patch("main.set_gpu"):

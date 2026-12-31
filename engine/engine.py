@@ -478,9 +478,11 @@ class Runner:
             }
             if self._readout() != "legacy":
                 version = (9 if getattr(self, "_reading_v9", False) else
-                           11 if getattr(self, "_reading_v11", False) else 13)
+                           11 if getattr(self, "_reading_v11", False) else self._joint_version())
                 policy["semantic_relation_transfer"].update(
                     version=version if self._conditional_nodes() else 7, readout=self._readout())
+                if version == 15 and self._conditional_nodes():
+                    policy["semantic_relation_transfer"]["reference_views"] = "clip_native_pixel_compensation"
         return policy
 
     def _class_heldout_recipe(self):
@@ -866,8 +868,9 @@ class Runner:
         source_version = saved_relation.get("version") if isinstance(saved_relation, dict) else None
         target_version = configured_policy.get("semantic_relation_transfer", {}).get("version")
         old_hidden = source_version == 7 and saved_relation.get("readout") == "hidden"
-        migrate_readout = (target_version in (7, 13) and (source_version in (3, 5, 6) or old_hidden
-                            or (source_version in (7, 8, 9, 10, 11, 12) and target_version == 13)))
+        migrate_readout = ((target_version in (7, 13, 15) and (source_version in (3, 5, 6) or old_hidden))
+                           or (target_version in (13, 15) and source_version in (7, 8, 9, 10, 11, 12))
+                           or (source_version, target_version) == (13, 15))
         if migrate_readout or (source_version, target_version) in ((3, 5), (3, 6), (5, 6)):
             # Only Session 0 has a complete, reproducible history in one file.
             if completed_session != 0:
@@ -881,12 +884,16 @@ class Runner:
             checkpoint_policy["semantic_relation_transfer"]["version"] = target_version
             if migrate_readout:
                 checkpoint_policy["semantic_relation_transfer"]["readout"] = self._readout()
+                if target_version == 15:
+                    checkpoint_policy["semantic_relation_transfer"]["reference_views"] = (
+                        configured_policy["semantic_relation_transfer"]["reference_views"])
         if (self._uses_semantic_relation_transfer() and isinstance(saved_relation, dict)
                 and saved_relation.get("version") in (1, 2)):
             if completed_session != 0:
                 raise ValueError("Use the original session_00.pth to refit the visual relation transform.")
             legacy = copy.deepcopy(configured_policy)
             legacy["semantic_relation_transfer"]["version"] = saved_relation["version"]
+            legacy["semantic_relation_transfer"].pop("reference_views", None)
             legacy["semantic_relation_transfer"].pop("readout", None)
             legacy["semantic_relation_transfer"].pop("metric")
             legacy["semantic_relation_transfer"].pop("expert_admission")
@@ -1153,7 +1160,7 @@ class Runner:
             if relation_state != self._uses_semantic_relation_transfer():
                 raise ValueError("Checkpoint prototype calibration does not match semantic relation transfer settings.")
             if relation_state:
-                if migrate_readout and source_version not in (9, 10, 11, 12):
+                if migrate_readout and source_version not in (9, 10, 11, 12, 13):
                     # Only Base can be rebuilt with all original training sources.
                     previous = state.pop("deployment", None)
                     if source_version in (7, 8) and saved_relation.get("readout") == "multiscale":
@@ -1164,10 +1171,10 @@ class Runner:
                             "image_proto", "base_metric", "visual_relation_weight", "final_feature_anchors")}
                         self._validate_deployment({**state, "deployment": self._base_deployment_source},
                                                   0, raw_base=True)
-                elif source_version in (7, 9, 10, 11, 12, 13):
-                    if source_version == 13 and "joint_centers" not in state["deployment"]:
+                elif source_version in (7, 9, 10, 11, 12, 13, 15):
+                    if source_version in (13, 15) and "joint_centers" not in state["deployment"]:
                         raise ValueError("Missing joint visual centers.")
-                    if migrate_readout and source_version in (9, 10) and target_version == 13:
+                    if migrate_readout and source_version in (9, 10) and target_version in (13, 15):
                         base = state["deployment"]
                         saved_stats = base["statistics"]
                         if not torch.allclose(saved_stats["between"], saved_stats["between"].T, atol=1e-6):
@@ -1176,6 +1183,8 @@ class Runner:
                             saved_stats["means"], state["support_count"], state["text_features"],
                             saved_stats["within"], base["base_metric"])
                     self._validate_deployment(state, session_index)
+                    if migrate_readout and source_version == 13:
+                        del state["deployment"]["joint_metric"], state["deployment"]["joint_centers"]
                 if session_index == 0:
                     weight = state.get("visual_relation_weight")
                     dim = torch.as_tensor(state["image_proto"]).size(-1)
@@ -1519,7 +1528,8 @@ class Runner:
         self.acc_list = list(acc_list)
         self.task_acc_list = [list(values) for values in task_acc_list]
         self.session_diagnostics = diagnostics
-        self._refresh_templates = bool(target_version == 13 and migrate_readout and source_version not in (11, 12))
+        self._refresh_templates = bool(target_version in (13, 15) and migrate_readout
+                                       and source_version not in (11, 12, 13))
         if self._refresh_templates:
             self._resume_state_dict_list[0].pop("pcdmoe_expert_templates", None)
         self._rescore_base = migrate_readout or (source_version in (3, 5) and target_version == 6)
@@ -2913,6 +2923,9 @@ class Runner:
     def _conditional_nodes(self):
         return self._readout() == "multiscale" and _cfg_value(self._pcdmoe(), "CONDITIONAL_PROTOTYPES", False)
 
+    def _joint_version(self):
+        return 15 if _cfg_value(self.cfg.DATASET, "NAME", "").lower() == "cifar100" else 13
+
     def _joint_readout(self):
         # Historical replay may reproduce v10 for diagnostics only.
         return (self._conditional_nodes() and not getattr(self, "_reading_v9", False)
@@ -3117,9 +3130,13 @@ class Runner:
             samples = x if session else base["final_feature_anchors"]["final_features"].to(x)
             adapted = deployment_unit(metric_unit(samples, metric), axis)
             shared = {k: v.to(x) for k, v in base["joint_metric"].items()} if session else None
+            text = state["text_features"].to(x)
+            if self._joint_version() == 15:
+                names = [self.data_manager.class_names[c] for c in state["class_ids"].tolist()]
+                text = self.model_without_dp.low_resolution_text(names)
             rows, shared = fit_joint_visual_rows(
                 adapted, torch.cat(references), columns, deployment["score_centers"].to(x),
-                state["text_features"].to(x), metric=shared)
+                text, metric=shared)
             deployment["joint_centers"] = rows
             if not session:
                 deployment["joint_metric"] = shared
@@ -4886,7 +4903,7 @@ class Runner:
                 "class_groups": class_groups.detach().cpu(), "history": trace}
 
     def _report_performance_acceptance(self, session_id, accuracy):
-        if accuracy.get("relation_diagnostics", {}).get("deployed") == "v13":
+        if accuracy.get("relation_diagnostics", {}).get("deployed") in ("v13", "v15"):
             # The historical CUB threshold of 76.34 is superseded by the full-curve gates.
             return
         settings = _cfg_value(self.cfg.TRAINER.BiMC, "PERFORMANCE_ACCEPTANCE", None)
@@ -4980,7 +4997,7 @@ class Runner:
         """Print complete diagnostics only. Never use evaluation labels to choose a readout."""
         if not diagnostics:
             return
-        for label in ("v5", "v6", "before_direction", "v7", "conditional", "v8", "v9", "v10", "v11", "v12", "v13"):
+        for label in ("v5", "v6", "before_direction", "v7", "conditional", "v8", "v9", "v10", "v11", "v12", "v13", "v15"):
             key = f"{label}_acc"
             if all(key in row for row in diagnostics):
                 curve = [row[key] for row in diagnostics]
@@ -4997,7 +5014,7 @@ class Runner:
             return
         for label, key in (("v7", "v7_task_acc"), ("v8", "v8_task_acc"),
                            ("v9", "v9_task_acc"), ("v10", "final_task_acc"), ("v11", "v11_task_acc"),
-                           ("v12", "v12_task_acc"), ("v13", "final_task_acc")):
+                           ("v12", "v12_task_acc"), ("v13", "final_task_acc"), ("v15", "final_task_acc")):
             # Legacy diagnostics only stored per-task scores for the deployed rule.
             if key not in last and last.get("deployed", "v8") == label:
                 key = "final_task_acc"
@@ -5090,7 +5107,8 @@ class Runner:
                   "Check the input dataset, preprocessing and precision.")
         self._report_paired_curves("Replay", diagnostics)
         if source_version == 11:
-            report_fscil_goals(scoring_cfg.DATASET.NAME, scores, tasks[-1][0], version=13)
+            report_fscil_goals(scoring_cfg.DATASET.NAME, scores, tasks[-1][0],
+                               version=int(diagnostics[-1]["deployed"][1:]))
         return scores
 
     def _refresh_base_templates(self):
@@ -5346,8 +5364,9 @@ class Runner:
                        for row in self.session_diagnostics]
         if len(diagnostics) == len(self.acc_list):
             self._report_paired_curves("Paired", diagnostics)
-        if diagnostics and diagnostics[-1].get("deployed") == "v13":
-            report_fscil_goals(self.cfg.DATASET.NAME, self.acc_list, self.task_acc_list[-1][0], version=13)
+        if diagnostics and diagnostics[-1].get("deployed") in ("v13", "v15"):
+            report_fscil_goals(self.cfg.DATASET.NAME, self.acc_list, self.task_acc_list[-1][0],
+                               version=self._joint_version())
         print(f"\nFinal session accuracy: {self.acc_list}")
         print("Session-wise class accuracy:")
         for index, values in enumerate(self.task_acc_list):
@@ -5547,7 +5566,7 @@ class Runner:
                     comparison["v11_acc"] = float(result["mean_acc"])
                     comparison["v11_task_acc"] = comparison["final_task_acc"]
                     if initial_scores:
-                        readout_label = "v13" if joint_scores else "v12"
+                        readout_label = f"v{self._joint_version()}" if joint_scores else "v12"
                         original = torch.cat(initial_scores)
                         initial = self.evaluator.calc_accuracy(original, targets, task_id, class_ids=class_ids)
                         was_correct = class_ids[original.argmax(1)].eq(targets)
@@ -5559,8 +5578,8 @@ class Runner:
                                           lost_vs_v11_by_task=(masks & ~correct & was_correct).sum(1).tolist())
                         if joint_scores:
                             prior = class_ids[v9_logits.argmax(1)].eq(targets)
-                            comparison.update(v13_acc=float(result["mean_acc"]),
-                                              gained_vs_v12_by_task=(masks & correct & ~prior).sum(1).tolist(),
+                            comparison[f"{readout_label}_acc"] = float(result["mean_acc"])
+                            comparison.update(gained_vs_v12_by_task=(masks & correct & ~prior).sum(1).tolist(),
                                               lost_vs_v12_by_task=(masks & ~correct & prior).sum(1).tolist())
                 comparison.update(
                     v5_acc=float(v5["mean_acc"]), v5_task_acc=[float(v) for v in v5["task_acc"]],

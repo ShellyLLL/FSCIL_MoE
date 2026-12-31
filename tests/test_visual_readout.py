@@ -72,6 +72,32 @@ class ReadoutTests(TestCase):
         self.assertTrue(torch.equal(feature, F.normalize(pool, dim=-1)))
         self.assertTrue(torch.equal(original, ref))
 
+    def test_cifar_views_use_one_clip_and_one_vote_per_source(self):
+        def encode(x, return_reference):
+            self.assertTrue(return_reference)
+            return x.mean((2, 3)), x.square().mean((2, 3))
+
+        owner = SimpleNamespace(device="cpu", cfg=SimpleNamespace(DATASET=SimpleNamespace(NAME="CIFAR100")),
+                                clip_model=SimpleNamespace(encode_image=Mock(side_effect=encode)),
+                                low_resolution_views=BiMC.low_resolution_views)
+        owner.visual_readout = lambda x: (F.normalize(x.mean((2, 3))), x.mean((2, 3)))
+        images = torch.randn(2, 3, 224, 224)
+        views = BiMC.low_resolution_views(images)
+        torch.testing.assert_close(views[0].flip(-1), views[1])
+        torch.testing.assert_close(views[2].flip(-1), views[3])
+        for view in BiMC.low_resolution_views(torch.ones_like(images)):
+            torch.testing.assert_close(view, torch.ones_like(view))
+        pair, original, frozen = BiMC.paired_visual_readout(owner, images)
+        self.assertEqual(owner.clip_model.encode_image.call_count, 4)
+        torch.testing.assert_close(pair, owner.visual_readout(images)[0])
+        torch.testing.assert_close(original, images.mean((2, 3)))
+        for block in (pair, frozen):
+            self.assertEqual(block.shape, (2, 3))
+            torch.testing.assert_close(block.norm(dim=1), torch.ones(2))
+        separate = BiMC.paired_visual_readout(owner, images[:1])
+        torch.testing.assert_close(pair[:1], separate[0])
+        torch.testing.assert_close(frozen[:1], separate[2])
+
     def test_multiscale_preserves_context_and_counts_one_source_per_image(self):
         images = torch.randn(3, 3, 14, 14)
         owner = SimpleNamespace(device="cpu", extract_img_feature=Mock(side_effect=lambda x: x.flatten(1)))

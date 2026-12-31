@@ -624,8 +624,38 @@ class BiMC(nn.Module):
         return pool_source_views(torch.stack(vectors, dim=1))
 
     @torch.no_grad()
+    def low_resolution_text(self, class_names):
+        """Pair acquisition-aware prompts with the existing class descriptions."""
+        templates = ["a " + quality + "photo of " + article + "{}."
+                     for quality in ("", "blurry ", "low resolution ", "pixelated ", "cropped ",
+                                     "bright ", "dark ", "close-up ", "small ")
+                     for article in ("a ", "the ")]
+        prompts, _ = self.inference_text_feature(class_names, templates, 0)
+        _, _, descriptions = self.inference_all_description_feature(
+            class_names, self.cfg.DATASET.GPT_PATH, 0)
+        return F.normalize(prompts.float() + descriptions.float(), dim=-1)
+
+    @staticmethod
+    def low_resolution_views(images):
+        # Compensate for smoothing over one native pixel after 32 -> 224 resize.
+        footprint = images.size(-1) // 32
+        smooth = F.avg_pool2d(images, footprint, 1, footprint // 2, count_include_pad=False)
+        detail = 2 * images - smooth
+        # Shift the crop boundary by half a ViT-B/16 patch on either side.
+        crop = F.interpolate(detail[:, :, 8:-8, 8:-8], size=images.shape[-2:],
+                             mode="bicubic", align_corners=False)
+        return detail, detail.flip(-1), crop, crop.flip(-1)
+
+    @torch.no_grad()
     def paired_visual_readout(self, images):
         """Run each frozen prefix once. Pool both visual tails by source."""
+        if self.cfg.DATASET.NAME.lower() == "cifar100":
+            ordinary, original = self.visual_readout(images)
+            frozen = [self.clip_model.encode_image(v, return_reference=True)[1]
+                      for v in self.low_resolution_views(images.to(self.device))]
+            global_pair = pool_source_views(torch.stack(frozen[:2], dim=1))
+            local_pair = pool_source_views(torch.stack(frozen[2:], dim=1))
+            return ordinary, original, F.normalize(global_pair + local_pair, dim=-1)
         pairs = [self.clip_model.encode_image(v, return_reference=True)
                  for v in self.multiscale_views(images.to(self.device))]
         adapted, frozen = zip(*pairs)
