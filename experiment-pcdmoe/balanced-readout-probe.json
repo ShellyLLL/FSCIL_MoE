@@ -1,0 +1,153 @@
+{
+  "probe": "class-balanced ridge readout over one prototype per class",
+  "official_incremental_test_used": false,
+  "future_pseudo_novel_classes_excluded_from_classifier": true,
+  "records": [
+    {
+      "fold": 0,
+      "active_new_classes": [
+        8,
+        19,
+        20,
+        22,
+        24,
+        25,
+        46,
+        49,
+        54,
+        56
+      ],
+      "historical_anchor_count": 160,
+      "incoming_support_count": 50,
+      "query_split": "even source IDs tune; odd source IDs held out",
+      "cosine_prototype_tune_overall": 0.8602620363235474,
+      "cosine_prototype_heldout_overall": 0.8325791954994202,
+      "ridge_candidates": [
+        {
+          "ridge": 0.01,
+          "tune_overall": 0.39737990498542786,
+          "heldout_overall": 0.39819005131721497
+        },
+        {
+          "ridge": 0.03,
+          "tune_overall": 0.4497816562652588,
+          "heldout_overall": 0.42533937096595764
+        },
+        {
+          "ridge": 0.1,
+          "tune_overall": 0.4803493320941925,
+          "heldout_overall": 0.42533937096595764
+        },
+        {
+          "ridge": 0.3,
+          "tune_overall": 0.49344977736473083,
+          "heldout_overall": 0.44343891739845276
+        },
+        {
+          "ridge": 1.0,
+          "tune_overall": 0.4104803502559662,
+          "heldout_overall": 0.38461539149284363
+        },
+        {
+          "ridge": 3.0,
+          "tune_overall": 0.27947598695755005,
+          "heldout_overall": 0.2805429995059967
+        },
+        {
+          "ridge": 10.0,
+          "tune_overall": 0.0786026194691658,
+          "heldout_overall": 0.06334841996431351
+        },
+        {
+          "ridge": 30.0,
+          "tune_overall": 0.026200873777270317,
+          "heldout_overall": 0.04977375641465187
+        },
+        {
+          "ridge": 100.0,
+          "tune_overall": 0.017467249184846878,
+          "heldout_overall": 0.031674209982156754
+        }
+      ],
+      "selected": {
+        "ridge": 0.3,
+        "tune_overall": 0.49344977736473083,
+        "heldout_overall": 0.44343891739845276
+      },
+      "heldout_delta_pp": -38.91402781009674
+    },
+    {
+      "fold": 1,
+      "active_new_classes": [
+        61,
+        67,
+        72,
+        74,
+        84,
+        85,
+        89,
+        96,
+        98,
+        99
+      ],
+      "historical_anchor_count": 160,
+      "incoming_support_count": 50,
+      "query_split": "even source IDs tune; odd source IDs held out",
+      "cosine_prototype_tune_overall": 0.8609865307807922,
+      "cosine_prototype_heldout_overall": 0.8370044231414795,
+      "ridge_candidates": [
+        {
+          "ridge": 0.01,
+          "tune_overall": 0.4304932653903961,
+          "heldout_overall": 0.44052863121032715
+        },
+        {
+          "ridge": 0.03,
+          "tune_overall": 0.4663677215576172,
+          "heldout_overall": 0.46255508065223694
+        },
+        {
+          "ridge": 0.1,
+          "tune_overall": 0.47533631324768066,
+          "heldout_overall": 0.4889867901802063
+        },
+        {
+          "ridge": 0.3,
+          "tune_overall": 0.4708520174026489,
+          "heldout_overall": 0.458149790763855
+        },
+        {
+          "ridge": 1.0,
+          "tune_overall": 0.38116592168807983,
+          "heldout_overall": 0.3788546323776245
+        },
+        {
+          "ridge": 3.0,
+          "tune_overall": 0.2690582871437073,
+          "heldout_overall": 0.24229075014591217
+        },
+        {
+          "ridge": 10.0,
+          "tune_overall": 0.1165919303894043,
+          "heldout_overall": 0.06607929617166519
+        },
+        {
+          "ridge": 30.0,
+          "tune_overall": 0.05829596519470215,
+          "heldout_overall": 0.035242289304733276
+        },
+        {
+          "ridge": 100.0,
+          "tune_overall": 0.035874441266059875,
+          "heldout_overall": 0.022026430815458298
+        }
+      ],
+      "selected": {
+        "ridge": 0.1,
+        "tune_overall": 0.47533631324768066,
+        "heldout_overall": 0.4889867901802063
+      },
+      "heldout_delta_pp": -34.80176329612732
+    }
+  ]
+}
